@@ -247,7 +247,7 @@ def extract_number(text: str, *, unit_scale: float = 1.0) -> float | None:
                 continue
             value = sign * parsed
             has_scale = any(
-                scale_word in body.lower().split()
+                scale_word in re.split(r"[\s-]+", body.lower())
                 for scale_word in ("thousand", "million", "billion")
             )
             if has_scale and unit_scale != 1.0 and unit_scale > 0.0:

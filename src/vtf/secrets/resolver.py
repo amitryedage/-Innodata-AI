@@ -13,7 +13,7 @@ from pydantic import SecretStr
 
 from vtf.secrets.keychain import VAULT_PASSPHRASE_KEY, get_keychain_secret
 from vtf.secrets.redact import KEY_PATTERNS, register_secret, snapshot_registered_secrets
-from vtf.secrets.vault import check_vault_permissions, load_vault
+from vtf.secrets.vault import VaultError, check_vault_permissions, load_vault
 
 PROVIDER_ENV_VARS: dict[str, str] = {
     "openai": "OPENAI_API_KEY",
@@ -50,6 +50,7 @@ class SecretResolver:
         self._passphrase_provider = passphrase_provider
         self._lock = threading.Lock()
         self._vault_cache: dict[str, str] | None = None
+        self._vault_error: VaultError | None = None
         self._vault_unlock_declined = False
 
     def _get_vault_passphrase(self) -> str | None:
@@ -64,6 +65,8 @@ class SecretResolver:
 
     def _read_from_vault(self, provider: str) -> str | None:
         with self._lock:
+            if self._vault_error is not None:
+                raise self._vault_error
             if not self.vault_path.exists() or self._vault_unlock_declined:
                 return None
             if self._vault_cache is None:
@@ -71,7 +74,11 @@ class SecretResolver:
                 if not passphrase:
                     self._vault_unlock_declined = True
                     return None
-                self._vault_cache = load_vault(self.vault_path, passphrase)
+                try:
+                    self._vault_cache = load_vault(self.vault_path, passphrase)
+                except VaultError as exc:
+                    self._vault_error = exc
+                    raise
             return self._vault_cache.get(provider) or None
 
     def resolve(self, provider: str) -> ResolvedSecret | None:

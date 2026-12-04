@@ -16,14 +16,23 @@ from vtf.secrets.resolver import SecretResolver
 DEFAULT_OPENAI_BASE_URL = "https://api.openai.com/v1"
 OPENAI_ALLOWED_HOSTS: frozenset[str] = frozenset({"api.openai.com"})
 REASONING_MODEL_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4", "gpt-5")
+NO_TEMPERATURE_PREFIXES: tuple[str, ...] = ("o1", "o3", "o4")
 
 
-def _uses_max_completion_tokens(model_id: str) -> bool:
+def _matches_prefix(model_id: str, prefixes: tuple[str, ...]) -> bool:
     normalized = model_id.strip().lower()
     return any(
         normalized == prefix or normalized.startswith(f"{prefix}-")
-        for prefix in REASONING_MODEL_PREFIXES
+        for prefix in prefixes
     )
+
+
+def _uses_max_completion_tokens(model_id: str) -> bool:
+    return _matches_prefix(model_id, REASONING_MODEL_PREFIXES)
+
+
+def _supports_temperature(model_id: str) -> bool:
+    return not _matches_prefix(model_id, NO_TEMPERATURE_PREFIXES)
 
 
 class OpenAIProvider:
@@ -100,8 +109,9 @@ class OpenAIProvider:
             request_kwargs: dict[str, Any] = {
                 "model": self.model_id,
                 "messages": messages,
-                "temperature": effective.temperature,
             }
+            if _supports_temperature(self.model_id):
+                request_kwargs["temperature"] = effective.temperature
             if _uses_max_completion_tokens(self.model_id):
                 request_kwargs["max_completion_tokens"] = effective.max_tokens
             else:
