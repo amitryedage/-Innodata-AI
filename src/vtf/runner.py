@@ -1,19 +1,24 @@
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
 
 import numpy as np
 
+from vtf.cache import ResponseCache, build_cache_key
 from vtf.config import RunConfig
 from vtf.generators.bar_chart import generate_bar_chart_task
 from vtf.providers.base import VisionProvider
 from vtf.providers.fake import FakeProvider
-from vtf.providers.registry import build
+from vtf.providers.registry import AllowedHostsMap, build
 from vtf.schemas import ModelResponse, Task, Verdict, write_jsonl
 from vtf.secrets.resolver import SecretResolver
+from vtf.secrets.vault import VaultError
 from vtf.verifier import verify_task
 
-SYSTEM_PROMPT = "Answer concisely with only the bar label."
+SYSTEM_PROMPT = "Answer concisely with only the final answer."
 
 
 @dataclass(frozen=True)
@@ -22,9 +27,14 @@ class ModelSummary:
     total: int
     correct: int
     incorrect: int
+    refused: int
     unparseable: int
     errors: int
     accuracy: float
+    input_tokens: int
+    output_tokens: int
+    total_cost_usd: float
+    cache_hits: int
 
 
 @dataclass(frozen=True)
@@ -37,6 +47,15 @@ class RunResult:
     summaries: list[ModelSummary]
 
 
+def _split_spec(spec: str) -> tuple[str, str]:
+    if ":" not in spec:
+        raise ValueError(f"Expected 'provider:model_id', got {spec!r}")
+    provider, model_id = spec.split(":", 1)
+    if not provider or not model_id:
+        raise ValueError(f"Expected non-empty 'provider:model_id', got {spec!r}")
+    return provider, model_id
+
+
 def _build_provider_for_tasks(
     spec: str,
     tasks: list[Task],
@@ -45,7 +64,7 @@ def _build_provider_for_tasks(
     config: RunConfig,
     secrets: SecretResolver,
     seed: int,
-    allowed_hosts: frozenset[str] | None = None,
+    allowed_hosts: AllowedHostsMap | None = None,
 ) -> VisionProvider:
     if spec == "fake:perfect":
         by_image = {
@@ -58,6 +77,7 @@ def _build_provider_for_tasks(
         )
     if spec == "fake:random":
         rng = np.random.default_rng(seed ^ 0x9E3779B9)
+        rng_lock = threading.Lock()
         labels_by_image = {
             (run_dir / task.image_path).resolve(): [str(lbl) for lbl in task.data["labels"]]
             for task in tasks
@@ -65,7 +85,8 @@ def _build_provider_for_tasks(
 
         def _random_answer(img_path: Path, _q: str) -> str:
             options = labels_by_image[img_path.resolve()]
-            idx = int(rng.integers(0, len(options)))
+            with rng_lock:
+                idx = int(rng.integers(0, len(options)))
             return options[idx]
 
         return FakeProvider("random", responder=_random_answer)
@@ -96,10 +117,14 @@ def run_benchmark(
     run_id: str | None = None,
     config: RunConfig | None = None,
     secrets: SecretResolver | None = None,
-    allowed_hosts: frozenset[str] | None = None,
+    allowed_hosts: AllowedHostsMap | None = None,
+    use_cache: bool = True,
+    cache_path: Path | None = None,
+    concurrency: int | None = None,
+    max_cost_usd: float | None = None,
 ) -> RunResult:
     if family != "bar_chart":
-        raise ValueError(f"Unsupported task family {family!r} in Level 1; expected 'bar_chart'")
+        raise ValueError(f"Unsupported task family {family!r} in Level 2; expected 'bar_chart'")
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}")
 
@@ -109,6 +134,8 @@ def run_benchmark(
         raise ValueError("No models specified; pass --models or set VTF_MODELS")
 
     active_seed = cfg.seed if seed is None else seed
+    effective_concurrency = max(1, cfg.concurrency if concurrency is None else concurrency)
+    effective_max_cost = cfg.max_cost_usd if max_cost_usd is None else max_cost_usd
     base_runs_dir = runs_dir or cfg.runs_dir
     effective_run_id, run_dir = _allocate_run_dir(base_runs_dir, run_id)
     images_dir = run_dir / "images"
@@ -132,12 +159,20 @@ def run_benchmark(
 
     resolver = secrets or SecretResolver(vault_path=cfg.vault_path, env_mode=cfg.env)
     params = cfg.inference_params()
+    cache = ResponseCache(cache_path or cfg.cache_path) if use_cache else None
 
-    responses: list[ModelResponse] = []
-    verdicts: list[Verdict] = []
-    summaries: list[ModelSummary] = []
+    spend_lock = threading.Lock()
+    budget_gate_lock = threading.Lock()
+    cumulative_spend_usd = 0.0
 
+    providers_by_spec: list[tuple[str, str, str, VisionProvider]] = []
+    seen_real_providers: set[str] = set()
     for spec in model_specs:
+        provider_name, model_id = _split_spec(spec)
+        if provider_name != "fake" and provider_name not in seen_real_providers:
+            seen_real_providers.add(provider_name)
+            with suppress(PermissionError, VaultError):
+                resolver.resolve(provider_name)
         provider = _build_provider_for_tasks(
             spec,
             tasks,
@@ -147,33 +182,129 @@ def run_benchmark(
             seed=active_seed,
             allowed_hosts=allowed_hosts,
         )
-        model_verdicts: list[Verdict] = []
-        for task in tasks:
-            response = provider.ask(
+        providers_by_spec.append((spec, provider_name, model_id, provider))
+
+    def _evaluate_one(
+        provider_name: str,
+        model_id: str,
+        provider: VisionProvider,
+        task: Task,
+    ) -> tuple[ModelResponse, Verdict]:
+        nonlocal cumulative_spend_usd
+        is_fake = provider_name == "fake"
+        endpoint_url = str(getattr(provider, "base_url", ""))
+        cache_key = (
+            build_cache_key(
+                provider=provider_name,
+                model_id=model_id,
+                base_url=endpoint_url,
+                image_sha256=task.image_sha256,
+                system_prompt=SYSTEM_PROMPT,
+                question=task.question,
+                params=params,
+            )
+            if cache is not None and not is_fake
+            else None
+        )
+
+        if cache is not None and cache_key is not None:
+            cached_resp = cache.get(cache_key)
+            if cached_resp is not None:
+                resp = cached_resp.model_copy(update={"task_id": task.task_id})
+                return resp, verify_task(task, resp)
+
+        def _invoke_and_record() -> ModelResponse:
+            nonlocal cumulative_spend_usd
+            if effective_max_cost is not None and not is_fake:
+                with spend_lock:
+                    if cumulative_spend_usd >= effective_max_cost:
+                        return ModelResponse(
+                            task_id=task.task_id,
+                            provider=provider_name,
+                            model_id=model_id,
+                            text="",
+                            latency_ms=0.0,
+                            error=f"Max cost limit ${effective_max_cost:.4f} reached",
+                        )
+            raw_resp = provider.ask(
                 run_dir / task.image_path,
                 task.question,
                 system=SYSTEM_PROMPT,
                 params=params,
             )
-            response_with_id = response.model_copy(update={"task_id": task.task_id})
-            verdict = verify_task(task, response_with_id)
-            responses.append(response_with_id)
-            verdicts.append(verdict)
-            model_verdicts.append(verdict)
+            resp = raw_resp.model_copy(update={"task_id": task.task_id})
+            if resp.cost_usd is not None and not resp.cached:
+                with spend_lock:
+                    cumulative_spend_usd += resp.cost_usd
+            return resp
+
+        if effective_max_cost is not None and not is_fake:
+            # Serialize budget-guarded calls so concurrent workers cannot overshoot --max-cost.
+            with budget_gate_lock:
+                resp = _invoke_and_record()
+        else:
+            resp = _invoke_and_record()
+
+        if cache is not None and cache_key is not None:
+            cache.put(cache_key, resp)
+        return resp, verify_task(task, resp)
+
+    responses: list[ModelResponse] = []
+    verdicts: list[Verdict] = []
+    summaries: list[ModelSummary] = []
+
+    work_items: list[tuple[int, int, str, str, str, VisionProvider, Task]] = []
+    for m_idx, (spec, provider_name, model_id, provider) in enumerate(providers_by_spec):
+        for t_idx, task in enumerate(tasks):
+            work_items.append((m_idx, t_idx, spec, provider_name, model_id, provider, task))
+
+    results_matrix: dict[tuple[int, int], tuple[ModelResponse, Verdict]] = {}
+    if effective_concurrency == 1 or len(work_items) <= 1:
+        for m_idx, t_idx, _spec, p_name, m_id, prov, task in work_items:
+            results_matrix[(m_idx, t_idx)] = _evaluate_one(p_name, m_id, prov, task)
+    else:
+        with ThreadPoolExecutor(max_workers=effective_concurrency) as executor:
+            futures = {
+                (m_idx, t_idx): executor.submit(_evaluate_one, p_name, m_id, prov, task)
+                for m_idx, t_idx, _spec, p_name, m_id, prov, task in work_items
+            }
+            for key, future in futures.items():
+                results_matrix[key] = future.result()
+
+    for m_idx, (spec, _p_name, _m_id, _prov) in enumerate(providers_by_spec):
+        model_responses: list[ModelResponse] = []
+        model_verdicts: list[Verdict] = []
+        for t_idx in range(len(tasks)):
+            resp, verd = results_matrix[(m_idx, t_idx)]
+            responses.append(resp)
+            verdicts.append(verd)
+            model_responses.append(resp)
+            model_verdicts.append(verd)
 
         correct_count = sum(1 for v in model_verdicts if v.outcome == "correct")
         incorrect_count = sum(1 for v in model_verdicts if v.outcome == "incorrect")
+        refused_count = sum(1 for v in model_verdicts if v.outcome == "refused")
         unparseable_count = sum(1 for v in model_verdicts if v.outcome == "unparseable")
         error_count = sum(1 for v in model_verdicts if v.outcome == "error")
+        in_tokens = sum(r.input_tokens or 0 for r in model_responses)
+        out_tokens = sum(r.output_tokens or 0 for r in model_responses)
+        total_cost = round(sum(r.cost_usd or 0.0 for r in model_responses if not r.cached), 6)
+        cache_hits = sum(1 for r in model_responses if r.cached)
+
         summaries.append(
             ModelSummary(
                 spec=spec,
                 total=len(model_verdicts),
                 correct=correct_count,
                 incorrect=incorrect_count,
+                refused=refused_count,
                 unparseable=unparseable_count,
                 errors=error_count,
                 accuracy=correct_count / len(model_verdicts),
+                input_tokens=in_tokens,
+                output_tokens=out_tokens,
+                total_cost_usd=total_cost,
+                cache_hits=cache_hits,
             )
         )
 

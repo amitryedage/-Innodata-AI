@@ -38,9 +38,14 @@ class RunConfig(BaseSettings):
     timeout_s: float = 60.0
     max_retries: int = 3
     seed: int = 42
+    concurrency: int = 4
+    max_cost_usd: float | None = None
     vault_path: Path = Field(default=Path(".vtf/secrets.vault"))
+    cache_path: Path = Field(default=Path(".vtf/cache.sqlite"))
     runs_dir: Path = Field(default=Path("runs"))
     openai_base_url: str | None = None
+    anthropic_base_url: str | None = None
+    gemini_base_url: str | None = None
 
     def model_specs(self) -> list[str]:
         return [item.strip() for item in self.models.split(",") if item.strip()]

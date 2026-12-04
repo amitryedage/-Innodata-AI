@@ -3,6 +3,7 @@ import logging
 import os
 import re
 import sys
+import threading
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -47,6 +48,7 @@ class SecretResolver:
         self.env_mode = env_mode
         self.dotenv_path = dotenv_path
         self._passphrase_provider = passphrase_provider
+        self._lock = threading.Lock()
         self._vault_cache: dict[str, str] | None = None
         self._vault_unlock_declined = False
 
@@ -61,15 +63,16 @@ class SecretResolver:
         return None
 
     def _read_from_vault(self, provider: str) -> str | None:
-        if not self.vault_path.exists() or self._vault_unlock_declined:
-            return None
-        if self._vault_cache is None:
-            passphrase = self._get_vault_passphrase()
-            if not passphrase:
-                self._vault_unlock_declined = True
+        with self._lock:
+            if not self.vault_path.exists() or self._vault_unlock_declined:
                 return None
-            self._vault_cache = load_vault(self.vault_path, passphrase)
-        return self._vault_cache.get(provider) or None
+            if self._vault_cache is None:
+                passphrase = self._get_vault_passphrase()
+                if not passphrase:
+                    self._vault_unlock_declined = True
+                    return None
+                self._vault_cache = load_vault(self.vault_path, passphrase)
+            return self._vault_cache.get(provider) or None
 
     def resolve(self, provider: str) -> ResolvedSecret | None:
         norm = provider.strip().lower()

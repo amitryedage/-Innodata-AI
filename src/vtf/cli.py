@@ -89,6 +89,34 @@ def providers() -> None:
     console.print(table)
 
 
+def _parse_allow_hosts(
+    allow_host: list[str] | None,
+    model_specs: list[str],
+) -> dict[str, frozenset[str]] | None:
+    if not allow_host:
+        return None
+    vendors = {spec.split(":", 1)[0].strip().lower() for spec in model_specs if ":" in spec}
+    real_vendors = vendors - {"fake"}
+    per_vendor: dict[str, set[str]] = {}
+    for raw in allow_host:
+        entry = raw.strip().lower()
+        if not entry:
+            continue
+        if ":" in entry:
+            vendor, host = entry.split(":", 1)
+            if vendor not in PROVIDER_ENV_VARS or not host:
+                raise ValueError(f"Expected 'provider:host' for --allow-host, got {raw!r}")
+            per_vendor.setdefault(vendor, set()).add(host)
+        else:
+            if len(real_vendors) > 1:
+                raise ValueError(
+                    "Prefix --allow-host as 'provider:host' when running multiple providers"
+                )
+            target = next(iter(real_vendors)) if real_vendors else "openai"
+            per_vendor.setdefault(target, set()).add(entry)
+    return {vendor: frozenset(hosts) for vendor, hosts in per_vendor.items()}
+
+
 @app.command()
 def run(
     family: Annotated[str, typer.Option("--family", help="Task family")] = "bar_chart",
@@ -112,6 +140,18 @@ def run(
         list[str] | None,
         typer.Option("--allow-host", help="Explicitly allowlisted custom endpoint host"),
     ] = None,
+    no_cache: Annotated[
+        bool,
+        typer.Option("--no-cache", help="Bypass response cache reads and writes"),
+    ] = False,
+    concurrency: Annotated[
+        int | None,
+        typer.Option("--concurrency", help="Max concurrent model requests"),
+    ] = None,
+    max_cost: Annotated[
+        float | None,
+        typer.Option("--max-cost", help="Abort uncached calls once spend reaches USD limit"),
+    ] = None,
 ) -> None:
     config = RunConfig()
     parsed_models = (
@@ -119,12 +159,9 @@ def run(
         if models is not None
         else None
     )
-    allowed = (
-        frozenset({"api.openai.com", *(h.strip().lower() for h in allow_host if h.strip())})
-        if allow_host
-        else None
-    )
+    active_specs = parsed_models if parsed_models is not None else config.model_specs()
     try:
+        allowed = _parse_allow_hosts(allow_host, active_specs)
         result = run_benchmark(
             family=family,
             n=n,
@@ -136,28 +173,39 @@ def run(
             run_id=run_id,
             config=config,
             allowed_hosts=allowed,
+            use_cache=not no_cache,
+            concurrency=concurrency,
+            max_cost_usd=max_cost,
         )
     except (ValueError, NotImplementedError, VaultError, PermissionError, OSError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
 
     table = Table(title=f"Run {result.run_id}")
-    table.add_column("Model")
-    table.add_column("Total", justify="right")
-    table.add_column("Correct", justify="right")
-    table.add_column("Incorrect", justify="right")
-    table.add_column("Unparseable", justify="right")
-    table.add_column("Errors", justify="right")
-    table.add_column("Accuracy", justify="right")
+    table.add_column("Model", no_wrap=True)
+    table.add_column("N", justify="right", no_wrap=True)
+    table.add_column("OK", justify="right", no_wrap=True)
+    table.add_column("Wrong", justify="right", no_wrap=True)
+    table.add_column("Ref", justify="right", no_wrap=True)
+    table.add_column("Unp", justify="right", no_wrap=True)
+    table.add_column("Err", justify="right", no_wrap=True)
+    table.add_column("Acc", justify="right", no_wrap=True)
+    table.add_column("Tokens", justify="right", no_wrap=True)
+    table.add_column("Cache", justify="right", no_wrap=True)
+    table.add_column("Cost", justify="right", no_wrap=True)
     for s in result.summaries:
         table.add_row(
             s.spec,
             str(s.total),
             str(s.correct),
             str(s.incorrect),
+            str(s.refused),
             str(s.unparseable),
             str(s.errors),
             f"{s.accuracy * 100:.1f}%",
+            f"{s.input_tokens}/{s.output_tokens}",
+            str(s.cache_hits),
+            f"${s.total_cost_usd:.4f}",
         )
     console.print(table)
     console.print(f"Artifacts saved to {result.run_dir}")

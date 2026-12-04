@@ -7,6 +7,8 @@ from openai import OpenAI
 from PIL import Image
 
 from vtf.config import InferenceParams, RunConfig, validate_endpoint_url
+from vtf.providers.pricing import estimate_cost_usd
+from vtf.providers.retry import call_with_retry
 from vtf.schemas import ModelResponse
 from vtf.secrets.redact import redact_structure, redact_text
 from vtf.secrets.resolver import SecretResolver
@@ -45,6 +47,7 @@ class OpenAIProvider:
             candidate_url,
             allowed_hosts=allowed_hosts or OPENAI_ALLOWED_HOSTS,
         )
+        self.base_url = self._base_url
 
     def ask(
         self,
@@ -92,7 +95,7 @@ class OpenAIProvider:
                 api_key=secret.get_secret_value(),
                 base_url=self._base_url,
                 timeout=effective.timeout_s,
-                max_retries=effective.max_retries,
+                max_retries=0,
             )
             request_kwargs: dict[str, Any] = {
                 "model": self.model_id,
@@ -104,7 +107,10 @@ class OpenAIProvider:
             else:
                 request_kwargs["max_tokens"] = effective.max_tokens
 
-            completion = client.chat.completions.create(**request_kwargs)
+            completion = call_with_retry(
+                lambda: client.chat.completions.create(**request_kwargs),
+                max_retries=effective.max_retries,
+            )
             elapsed_ms = (time.perf_counter() - start) * 1000.0
             if not completion.choices:
                 return ModelResponse(
@@ -118,6 +124,8 @@ class OpenAIProvider:
             choice = completion.choices[0]
             text = (choice.message.content or "").strip()
             usage = completion.usage
+            in_tok = usage.prompt_tokens if usage else None
+            out_tok = usage.completion_tokens if usage else None
             raw_dump = completion.model_dump()
             cleaned_raw = redact_structure(raw_dump)
             return ModelResponse(
@@ -125,10 +133,11 @@ class OpenAIProvider:
                 model_id=self.model_id,
                 text=text,
                 latency_ms=elapsed_ms,
-                input_tokens=usage.prompt_tokens if usage else None,
-                output_tokens=usage.completion_tokens if usage else None,
+                input_tokens=in_tok,
+                output_tokens=out_tok,
                 sent_image_size=sent_size,
                 finish_reason=choice.finish_reason,
+                cost_usd=estimate_cost_usd("openai", self.model_id, in_tok, out_tok),
                 raw=cleaned_raw if isinstance(cleaned_raw, dict) else {},
             )
         except Exception as exc:

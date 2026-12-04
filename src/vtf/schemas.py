@@ -44,6 +44,8 @@ class ModelResponse(BaseModel):
     output_tokens: int | None = None
     sent_image_size: tuple[int, int] | None = None
     finish_reason: str | None = None
+    cost_usd: float | None = None
+    cached: bool = False
     error: str | None = None
     raw: dict[str, Any] = Field(default_factory=dict)
 
