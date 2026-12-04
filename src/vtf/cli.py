@@ -7,6 +7,7 @@ from rich.console import Console
 from rich.table import Table
 
 from vtf.config import RunConfig
+from vtf.generators.difficulty import DifficultyPreset
 from vtf.runner import run_benchmark
 from vtf.secrets.keychain import VAULT_PASSPHRASE_KEY, set_keychain_secret
 from vtf.secrets.redact import install_redaction_filter
@@ -119,18 +120,26 @@ def _parse_allow_hosts(
 
 @app.command()
 def run(
-    family: Annotated[str, typer.Option("--family", help="Task family")] = "bar_chart",
+    family: Annotated[str, typer.Option("--family", help="Task family or 'all'")] = "all",
+    skill: Annotated[str, typer.Option("--skill", help="Skill filter or 'all'")] = "all",
+    difficulty: Annotated[
+        DifficultyPreset | None,
+        typer.Option("--difficulty", help="Difficulty preset: easy, medium, or hard"),
+    ] = None,
     n: Annotated[int, typer.Option("--n", help="Number of tasks to generate")] = 20,
     models: Annotated[
         str | None,
         typer.Option("--models", help="Comma-separated provider:model_id specs"),
     ] = None,
     seed: Annotated[int | None, typer.Option("--seed", help="Base RNG seed")] = None,
-    n_bars: Annotated[int, typer.Option("--n-bars", help="Number of bars per chart")] = 6,
+    n_bars: Annotated[
+        int | None,
+        typer.Option("--n-bars", help="Override number of items per chart"),
+    ] = None,
     min_gap_pct: Annotated[
-        float,
-        typer.Option("--min-gap-pct", help="Minimum percentage gap between top two bars"),
-    ] = 5.0,
+        float | None,
+        typer.Option("--min-gap-pct", help="Override minimum percentage gap between values"),
+    ] = None,
     runs_dir: Annotated[
         Path | None,
         typer.Option("--runs-dir", help="Output directory for run artifacts"),
@@ -164,6 +173,8 @@ def run(
         allowed = _parse_allow_hosts(allow_host, active_specs)
         result = run_benchmark(
             family=family,
+            skill=skill,
+            difficulty=difficulty,
             n=n,
             models=parsed_models,
             seed=seed,

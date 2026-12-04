@@ -9,7 +9,8 @@ import numpy as np
 
 from vtf.cache import ResponseCache, build_cache_key
 from vtf.config import RunConfig
-from vtf.generators.bar_chart import generate_bar_chart_task
+from vtf.generators.difficulty import DifficultyKnobs, DifficultyPreset, knobs_for_preset
+from vtf.generators.registry import generate_task_batch
 from vtf.providers.base import VisionProvider
 from vtf.providers.fake import FakeProvider
 from vtf.providers.registry import AllowedHostsMap, build
@@ -78,16 +79,21 @@ def _build_provider_for_tasks(
     if spec == "fake:random":
         rng = np.random.default_rng(seed ^ 0x9E3779B9)
         rng_lock = threading.Lock()
-        labels_by_image = {
-            (run_dir / task.image_path).resolve(): [str(lbl) for lbl in task.data["labels"]]
-            for task in tasks
-        }
+        task_by_image = {(run_dir / task.image_path).resolve(): task for task in tasks}
 
         def _random_answer(img_path: Path, _q: str) -> str:
-            options = labels_by_image[img_path.resolve()]
+            task = task_by_image[img_path.resolve()]
             with rng_lock:
-                idx = int(rng.integers(0, len(options)))
-            return options[idx]
+                if task.answer_type == "boolean":
+                    return "True" if int(rng.integers(0, 2)) == 1 else "False"
+                if task.choices:
+                    return str(task.choices[int(rng.integers(0, len(task.choices)))])
+                cand_labels = task.data.get("candidate_labels") or task.data.get("labels")
+                if task.answer_type == "label" and isinstance(cand_labels, list) and cand_labels:
+                    return str(cand_labels[int(rng.integers(0, len(cand_labels)))])
+                if task.skill == "count":
+                    return str(int(rng.integers(0, max(2, len(task.data.get("values", [])) + 1))))
+                return str(int(rng.integers(10, 101)))
 
         return FakeProvider("random", responder=_random_answer)
     return build(spec, config=config, secrets=secrets, allowed_hosts=allowed_hosts)
@@ -105,14 +111,29 @@ def _allocate_run_dir(base_runs_dir: Path, run_id: str | None) -> tuple[str, Pat
     return candidate, base_runs_dir / candidate
 
 
+def _parse_csv_filter(raw: str | None) -> list[str] | None:
+    if raw is None:
+        return None
+    norm = raw.strip()
+    if not norm or norm.lower() == "all":
+        return None
+    parts = [part.strip() for part in norm.split(",") if part.strip()]
+    if not parts:
+        raise ValueError(f"Invalid empty filter: {raw!r}")
+    return parts
+
+
 def run_benchmark(
     *,
-    family: str = "bar_chart",
+    family: str = "all",
+    skill: str = "all",
+    difficulty: DifficultyPreset | None = None,
+    knobs: DifficultyKnobs | None = None,
     n: int = 20,
     models: list[str] | None = None,
     seed: int | None = None,
-    n_bars: int = 6,
-    min_gap_pct: float = 5.0,
+    n_bars: int | None = None,
+    min_gap_pct: float | None = None,
     runs_dir: Path | None = None,
     run_id: str | None = None,
     config: RunConfig | None = None,
@@ -123,8 +144,6 @@ def run_benchmark(
     concurrency: int | None = None,
     max_cost_usd: float | None = None,
 ) -> RunResult:
-    if family != "bar_chart":
-        raise ValueError(f"Unsupported task family {family!r} in Level 2; expected 'bar_chart'")
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}")
 
@@ -141,19 +160,26 @@ def run_benchmark(
     images_dir = run_dir / "images"
     images_dir.mkdir(parents=True, exist_ok=True)
 
-    tasks: list[Task] = []
-    for idx in range(n):
-        task_id = f"bar_{idx + 1:04d}"
-        rel_path = f"images/{task_id}.png"
-        task = generate_bar_chart_task(
-            task_id=task_id,
-            seed=active_seed + idx,
-            image_path=run_dir / rel_path,
-            image_rel_path=rel_path,
-            n_bars=n_bars,
-            min_gap_pct=min_gap_pct,
-        )
-        tasks.append(task)
+    if knobs is not None:
+        active_knobs = knobs
+    else:
+        base_knobs = knobs_for_preset(difficulty) if difficulty is not None else DifficultyKnobs()
+        updates: dict[str, int | float] = {}
+        if n_bars is not None:
+            updates["n_items"] = n_bars
+        if min_gap_pct is not None:
+            updates["min_gap_pct"] = min_gap_pct
+        active_knobs = base_knobs.model_copy(update=updates) if updates else base_knobs
+        DifficultyKnobs.model_validate(active_knobs.model_dump())
+
+    tasks = generate_task_batch(
+        n=n,
+        run_dir=run_dir,
+        base_seed=active_seed,
+        families=_parse_csv_filter(family),
+        skills=_parse_csv_filter(skill),
+        knobs=active_knobs,
+    )
 
     write_jsonl(run_dir / "tasks.jsonl", list(tasks))
 

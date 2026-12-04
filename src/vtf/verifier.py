@@ -143,6 +143,9 @@ def _conclusive_clauses(text: str) -> list[str]:
 def _candidate_labels(task: Task) -> list[str]:
     if task.choices:
         return [str(choice) for choice in task.choices]
+    candidate_labels = task.data.get("candidate_labels")
+    if isinstance(candidate_labels, list):
+        return [str(label) for label in candidate_labels]
     raw_labels = task.data.get("labels")
     if isinstance(raw_labels, list):
         return [str(label) for label in raw_labels]
