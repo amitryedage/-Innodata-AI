@@ -1,0 +1,62 @@
+[project]
+name = "visual-task-factory"
+version = "0.1.0"
+description = "Self-verifying synthetic visual benchmark factory for multimodal AI models"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "anthropic>=0.40.0",
+    "argon2-cffi>=23.1.0",
+    "cryptography>=43.0.0",
+    "google-genai>=1.0.0",
+    "keyring>=25.0.0",
+    "matplotlib>=3.9.0",
+    "numpy>=2.0.0",
+    "openai>=1.50.0",
+    "pandas>=2.2.0",
+    "pillow>=10.4.0",
+    "pydantic>=2.9.0",
+    "pydantic-settings>=2.5.0",
+    "python-dotenv>=1.0.1",
+    "rich>=13.9.0",
+    "typer>=0.12.5",
+]
+
+[project.scripts]
+vtf = "vtf.cli:app"
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["src/vtf"]
+
+[dependency-groups]
+dev = [
+    "detect-secrets>=1.5.0",
+    "mypy>=1.11.0",
+    "pip-audit>=2.7.0",
+    "pre-commit>=4.0.0",
+    "pytest>=8.3.0",
+    "pytest-cov>=5.0.0",
+    "ruff>=0.7.0",
+]
+
+[tool.ruff]
+line-length = 100
+target-version = "py312"
+
+[tool.ruff.lint]
+select = ["E", "F", "I", "UP", "B", "SIM", "ERA", "S501"]
+
+[tool.mypy]
+python_version = "3.12"
+mypy_path = "src"
+packages = ["vtf"]
+strict = true
+warn_unused_configs = true
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
