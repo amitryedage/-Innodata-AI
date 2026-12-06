@@ -3,6 +3,10 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
 
+from vtf.agents.economy import (
+    EconomyEngine,
+    EconomyEscalationError,
+)
 from vtf.agents.events import EventLogger
 from vtf.agents.llm import (
     TextLLMClient,
@@ -12,6 +16,7 @@ from vtf.agents.llm import (
 )
 from vtf.agents.messages import (
     DETERMINISTIC_ONLY_ROLES,
+    AgentAccountState,
     AgentMode,
     AnalysisReport,
     AnswerKeyResult,
@@ -33,7 +38,7 @@ from vtf.agents.protocols import (
     TaskPlannerAgent,
     VerifierAgent,
 )
-from vtf.agents.supervisor import SupervisorAgent, SupervisorHaltError
+from vtf.agents.supervisor import SupervisorAgent, SupervisorConfig, SupervisorHaltError
 from vtf.agents.workers import (
     AgentBudget,
     CodeAnswerKeyBuilder,
@@ -102,6 +107,8 @@ class PipelineResult:
     events_path: Path
     analysis_path: Path
     supervisor_verdicts: list[SupervisorVerdict] = field(default_factory=list)
+    ledger_path: Path | None = None
+    economy_accounts: dict[str, AgentAccountState] | None = None
 
 
 class MainAgent:
@@ -118,6 +125,7 @@ class MainAgent:
         verifier: VerifierAgent | None = None,
         analyst_reporter: AnalystReporterAgent | None = None,
         supervisor: SupervisorAgent | None = None,
+        economy: EconomyEngine | None = None,
     ) -> None:
         self._planner = planner
         self._image_generator = image_generator
@@ -127,6 +135,7 @@ class MainAgent:
         self._verifier = verifier
         self._analyst_reporter = analyst_reporter
         self._supervisor = supervisor
+        self._economy = economy
 
     @staticmethod
     def assert_llm_takeover_allowed(role: str) -> None:
@@ -203,6 +212,7 @@ class MainAgent:
         agent_takeover_writer: bool = True,
         agent_takeover_reporter: bool = True,
         supervisor: SupervisorAgent | None = None,
+        economy: EconomyEngine | None = None,
     ) -> PipelineResult:
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
@@ -247,7 +257,64 @@ class MainAgent:
 
         logger = EventLogger(run_dir / "events.jsonl", effective_run_id)
         budget = AgentBudget(effective_max_cost)
-        active_supervisor = supervisor if supervisor is not None else self._supervisor
+        raw_supervisor = supervisor if supervisor is not None else self._supervisor
+        active_economy = economy if economy is not None else self._economy
+        ledger_out_path = run_dir / "ledger.jsonl"
+
+        active_roles_for_economy: list[str] = ["question_writer", "analyst_reporter"]
+        if self._planner is not None or resolved_mode == "llm":
+            active_roles_for_economy.append("task_planner")
+        if raw_supervisor is not None:
+            active_roles_for_economy.append("supervisor")
+
+        if active_economy is not None:
+            try:
+                active_economy.start_round(
+                    run_id=effective_run_id,
+                    agents=active_roles_for_economy,
+                )
+            except EconomyEscalationError as exc:
+                logger.log_handoff(
+                    from_agent=self.name,
+                    to_agent=self.name,
+                    message_type="EconomyEscalation",
+                    input_obj={"suspended": exc.suspended_agents},
+                    output_obj={"error": str(exc)},
+                    payload={"suspended": exc.suspended_agents},
+                )
+                active_economy.write_run_ledger(ledger_out_path)
+                raise
+
+        if raw_supervisor is not None and active_economy is not None:
+            req_spot = active_economy.required_spot_check_rate(
+                raw_supervisor._cfg.spot_check_rate
+            )
+            if req_spot > raw_supervisor._cfg.spot_check_rate:
+                prob_cfg = SupervisorConfig(
+                    max_retries=raw_supervisor._cfg.max_retries,
+                    spot_check_rate=req_spot,
+                    spot_check_min=raw_supervisor._cfg.spot_check_min,
+                    max_error_rate=raw_supervisor._cfg.max_error_rate,
+                    max_empty_rate=raw_supervisor._cfg.max_empty_rate,
+                    max_unparseable_rate=raw_supervisor._cfg.max_unparseable_rate,
+                    min_rate_sample=raw_supervisor._cfg.min_rate_sample,
+                    max_parser_disagreement=raw_supervisor._cfg.max_parser_disagreement,
+                    min_balance_sample=raw_supervisor._cfg.min_balance_sample,
+                    max_balance_ratio=raw_supervisor._cfg.max_balance_ratio,
+                    min_claim_sample=raw_supervisor._cfg.min_claim_sample,
+                    verify_render_match=raw_supervisor._cfg.verify_render_match,
+                    seed=raw_supervisor._cfg.seed,
+                )
+                active_supervisor: SupervisorAgent | None = SupervisorAgent(
+                    config=prob_cfg,
+                    llm=raw_supervisor._llm,
+                    budget=raw_supervisor._budget,
+                )
+            else:
+                active_supervisor = raw_supervisor
+        else:
+            active_supervisor = raw_supervisor
+
         supervisor_verdicts: list[SupervisorVerdict] = []
 
         def _log_supervisor_verdict(verdict: SupervisorVerdict, input_obj: Any) -> None:
@@ -270,20 +337,52 @@ class MainAgent:
                 },
             )
 
-        planner: TaskPlannerAgent = self._planner or CodeTaskPlanner()
+        def _persist_economy_on_halt() -> None:
+            if active_economy is not None:
+                active_economy.write_run_ledger(ledger_out_path)
+
+        planner_suspended = active_economy is not None and active_economy.is_suspended(
+            "task_planner"
+        )
+        writer_suspended = active_economy is not None and active_economy.is_suspended(
+            "question_writer"
+        )
+        reporter_suspended = active_economy is not None and active_economy.is_suspended(
+            "analyst_reporter"
+        )
+
+        if planner_suspended and active_economy is not None:
+            active_economy.record_takeover(
+                "task_planner",
+                fallback_strategy="code_task_planner",
+                run_id=effective_run_id,
+            )
+            planner: TaskPlannerAgent = CodeTaskPlanner()
+        else:
+            planner = self._planner or CodeTaskPlanner()
+
         image_generator: ImageGeneratorAgent = self._image_generator or CodeImageGenerator()
         writer_llm = text_llm if (resolved_mode == "llm" and agent_takeover_writer) else None
         reporter_llm = text_llm if (resolved_mode == "llm" and agent_takeover_reporter) else None
 
-        question_writer: QuestionWriterAgent = (
-            self._question_writer
-            or TemplateAndLLMQuestionWriter(
-                llm=writer_llm,
-                cache_path=effective_cache_path,
-                use_cache=use_cache,
-                budget=budget,
+        template_fallback_writer = TemplateAndLLMQuestionWriter()
+        if writer_suspended and active_economy is not None:
+            active_economy.record_takeover(
+                "question_writer",
+                fallback_strategy="deterministic_template",
+                run_id=effective_run_id,
             )
-        )
+            question_writer: QuestionWriterAgent = template_fallback_writer
+        else:
+            question_writer = (
+                self._question_writer
+                or TemplateAndLLMQuestionWriter(
+                    llm=writer_llm,
+                    cache_path=effective_cache_path,
+                    use_cache=use_cache,
+                    budget=budget,
+                )
+            )
         answer_key_builder: AnswerKeyBuilderAgent = (
             self._answer_key_builder or CodeAnswerKeyBuilder()
         )
@@ -294,9 +393,20 @@ class MainAgent:
             seed=active_seed,
         )
         verifier: VerifierAgent = self._verifier or CodeVerifier()
-        analyst_reporter: AnalystReporterAgent = (
-            self._analyst_reporter or HybridAnalystReporter(llm=reporter_llm, budget=budget)
-        )
+        if reporter_suspended and active_economy is not None:
+            active_economy.record_takeover(
+                "analyst_reporter",
+                fallback_strategy="deterministic_ci_report",
+                run_id=effective_run_id,
+            )
+            analyst_reporter: AnalystReporterAgent = HybridAnalystReporter(
+                llm=None,
+                budget=budget,
+            )
+        else:
+            analyst_reporter = (
+                self._analyst_reporter or HybridAnalystReporter(llm=reporter_llm, budget=budget)
+            )
 
         plan_request = PlanRequest(
             run_id=effective_run_id,
@@ -352,74 +462,110 @@ class MainAgent:
                 payload={"item": item.model_dump(mode="json")},
             )
 
-        gen_attempt = 0
-        while True:
-            raw_visuals: list[GeneratedVisual] = image_generator.generate(plan, run_dir=run_dir)
-            visual_by_id: dict[str, GeneratedVisual] = {}
-            for v in raw_visuals:
-                if v.task_id in visual_by_id:
-                    raise ValueError(f"Duplicate task_id in GeneratedVisuals: {v.task_id!r}")
-                visual_by_id[v.task_id] = v
-            if set(visual_by_id) != set(item_by_id):
-                raise ValueError("ImageGenerator output task_ids do not match TaskPlan items")
-            visuals = [visual_by_id[item.task_id] for item in plan.items]
+        if active_economy is not None and not planner_suspended:
+            active_economy.reward_pass(
+                "task_planner",
+                run_id=effective_run_id,
+                reason="valid_task_plan",
+            )
 
-            for visual in visuals:
-                src_item = item_by_id[visual.task_id]
+        def _generate_and_verify_visuals() -> list[GeneratedVisual]:
+            gen_attempt = 0
+            while True:
+                raw_visuals = image_generator.generate(plan, run_dir=run_dir)
+                visual_by_id: dict[str, GeneratedVisual] = {}
+                for v in raw_visuals:
+                    if v.task_id in visual_by_id:
+                        raise ValueError(f"Duplicate task_id in GeneratedVisuals: {v.task_id!r}")
+                    visual_by_id[v.task_id] = v
+                if set(visual_by_id) != set(item_by_id):
+                    raise ValueError("ImageGenerator output task_ids do not match TaskPlan items")
+                ordered_visuals = [visual_by_id[item.task_id] for item in plan.items]
+
+                for vis in ordered_visuals:
+                    src_item = item_by_id[vis.task_id]
+                    logger.log_handoff(
+                        from_agent=planner.name,
+                        to_agent=image_generator.name,
+                        message_type="GeneratedVisual",
+                        task_id=vis.task_id,
+                        input_obj=src_item,
+                        output_obj=vis,
+                        payload={
+                            "image_path": vis.image_path,
+                            "image_sha256": vis.image_sha256,
+                            "family": vis.family,
+                            "skill": vis.skill,
+                            "seed": vis.seed,
+                            "difficulty": vis.difficulty,
+                        },
+                    )
+                if active_supervisor is None:
+                    return ordered_visuals
+                gen_sv = active_supervisor.check_generator(
+                    plan,
+                    ordered_visuals,
+                    run_dir=run_dir,
+                    retry_count=gen_attempt,
+                )
+                _log_supervisor_verdict(gen_sv, ordered_visuals)
+                if gen_sv.approved:
+                    return ordered_visuals
+                if gen_sv.action in {"pause_pipeline", "escalate_to_human"}:
+                    _persist_economy_on_halt()
+                    raise SupervisorHaltError(gen_sv)
+                gen_attempt += 1
+
+        def _draft_questions_for_visuals(cur_visuals: list[GeneratedVisual]) -> list[DraftQuestion]:
+            result_drafts: list[DraftQuestion] = []
+            for vis in cur_visuals:
+                active_writer = (
+                    template_fallback_writer
+                    if (
+                        active_economy is not None
+                        and active_economy.is_suspended("question_writer")
+                    )
+                    else question_writer
+                )
+                d_item = active_writer.write(vis)
+                if (
+                    active_economy is not None
+                    and d_item.fallback_reason is not None
+                    and resolved_mode == "llm"
+                    and not active_economy.is_suspended("question_writer")
+                ):
+                    active_economy.penalize(
+                        "question_writer",
+                        severity="low",
+                        reason=f"self_reported:{d_item.fallback_reason}",
+                        run_id=effective_run_id,
+                        task_id=vis.task_id,
+                        self_reported=True,
+                    )
                 logger.log_handoff(
-                    from_agent=planner.name,
-                    to_agent=image_generator.name,
-                    message_type="GeneratedVisual",
-                    task_id=visual.task_id,
-                    input_obj=src_item,
-                    output_obj=visual,
+                    from_agent=image_generator.name,
+                    to_agent=active_writer.name,
+                    message_type="DraftQuestion",
+                    task_id=vis.task_id,
+                    input_obj=vis,
+                    output_obj=d_item,
                     payload={
-                        "image_path": visual.image_path,
-                        "image_sha256": visual.image_sha256,
-                        "family": visual.family,
-                        "skill": visual.skill,
-                        "seed": visual.seed,
-                        "difficulty": visual.difficulty,
+                        "template_id": d_item.template_id,
+                        "question_mode": d_item.question_mode,
+                        "cache_hit": d_item.cache_hit,
+                        "fallback_reason": d_item.fallback_reason,
+                        "question": d_item.question,
                     },
                 )
-            if active_supervisor is None:
-                break
-            gen_sv = active_supervisor.check_generator(
-                plan,
-                visuals,
-                run_dir=run_dir,
-                retry_count=gen_attempt,
-            )
-            _log_supervisor_verdict(gen_sv, visuals)
-            if gen_sv.approved:
-                break
-            if gen_sv.action in {"pause_pipeline", "escalate_to_human"}:
-                raise SupervisorHaltError(gen_sv)
-            gen_attempt += 1
+                result_drafts.append(d_item)
+            return result_drafts
 
-        template_fallback_writer = TemplateAndLLMQuestionWriter()
-        drafts: list[DraftQuestion] = []
-        for visual in visuals:
-            draft = question_writer.write(visual)
-            logger.log_handoff(
-                from_agent=image_generator.name,
-                to_agent=question_writer.name,
-                message_type="DraftQuestion",
-                task_id=visual.task_id,
-                input_obj=visual,
-                output_obj=draft,
-                payload={
-                    "template_id": draft.template_id,
-                    "question_mode": draft.question_mode,
-                    "cache_hit": draft.cache_hit,
-                    "fallback_reason": draft.fallback_reason,
-                    "question": draft.question,
-                },
-            )
-            drafts.append(draft)
+        visuals = _generate_and_verify_visuals()
+        drafts: list[DraftQuestion] = _draft_questions_for_visuals(visuals)
 
         if active_supervisor is not None:
             qw_attempt = 0
+            upstream_rechecks = 0
             while True:
                 qw_sv = active_supervisor.check_question_writer(
                     visuals,
@@ -430,11 +576,71 @@ class MainAgent:
                 )
                 _log_supervisor_verdict(qw_sv, drafts)
                 if qw_sv.approved:
+                    if active_economy is not None and not active_economy.is_suspended(
+                        "question_writer"
+                    ):
+                        active_economy.reward_pass(
+                            "question_writer",
+                            run_id=effective_run_id,
+                            reason="passed_supervisor_question_check",
+                        )
                     break
-                if qw_sv.action in {"pause_pipeline", "escalate_to_human"}:
-                    raise SupervisorHaltError(qw_sv)
+
                 if qw_sv.blamed_agent == "image_generator":
+                    if (
+                        upstream_rechecks < active_supervisor._cfg.max_retries
+                        and qw_sv.action == "reject_with_reason"
+                    ):
+                        upstream_rechecks += 1
+                        logger.log_handoff(
+                            from_agent=self.name,
+                            to_agent=image_generator.name,
+                            message_type="UpstreamRecheck",
+                            input_obj={"reason": qw_sv.reason},
+                            output_obj={"attempt": upstream_rechecks},
+                            payload={"reason": qw_sv.reason, "attempt": upstream_rechecks},
+                        )
+                        visuals = _generate_and_verify_visuals()
+                        drafts = _draft_questions_for_visuals(visuals)
+                        continue
+                    _persist_economy_on_halt()
                     raise SupervisorHaltError(qw_sv.model_copy(update={"action": "pause_pipeline"}))
+
+                if active_economy is not None:
+                    try:
+                        for finding in qw_sv.findings:
+                            active_economy.penalize(
+                                finding.blamed_agent,
+                                severity=finding.severity,
+                                reason=finding.code,
+                                run_id=effective_run_id,
+                                task_id=finding.task_id,
+                            )
+                    except EconomyEscalationError as esc_exc:
+                        logger.log_handoff(
+                            from_agent=self.name,
+                            to_agent=self.name,
+                            message_type="EconomyEscalation",
+                            input_obj={"suspended": esc_exc.suspended_agents},
+                            output_obj={"error": str(esc_exc)},
+                            payload={"suspended": esc_exc.suspended_agents},
+                        )
+                        _persist_economy_on_halt()
+                        raise
+
+                qw_suspended_now = (
+                    active_economy is not None and active_economy.is_suspended("question_writer")
+                )
+                if qw_sv.action in {"pause_pipeline", "escalate_to_human"} and not qw_suspended_now:
+                    _persist_economy_on_halt()
+                    raise SupervisorHaltError(qw_sv)
+
+                if qw_suspended_now and active_economy is not None:
+                    active_economy.record_takeover(
+                        "question_writer",
+                        fallback_strategy="deterministic_template",
+                        run_id=effective_run_id,
+                    )
 
                 bad_ids = {f.task_id for f in qw_sv.findings if f.task_id is not None}
                 updated_drafts: list[DraftQuestion] = []
@@ -442,7 +648,12 @@ class MainAgent:
                     if bad_ids and visual.task_id not in bad_ids:
                         updated_drafts.append(current_draft)
                         continue
-                    if (
+                    if qw_suspended_now:
+                        new_draft = template_fallback_writer.write_template_only(
+                            visual,
+                            fallback_reason=f"takeover:{qw_sv.reason}",
+                        )
+                    elif (
                         current_draft.question_mode == "llm"
                         and hasattr(question_writer, "write_template_only")
                     ):
@@ -545,8 +756,44 @@ class MainAgent:
             if ak_sv.approved:
                 break
             if ak_sv.action in {"pause_pipeline", "escalate_to_human"}:
+                if active_economy is not None and ak_sv.blamed_agent:
+                    for finding in ak_sv.findings:
+                        active_economy.penalize(
+                            finding.blamed_agent,
+                            severity=finding.severity,
+                            reason=finding.code,
+                            run_id=effective_run_id,
+                            task_id=finding.task_id,
+                        )
+                _persist_economy_on_halt()
                 raise SupervisorHaltError(ak_sv)
+            if ak_sv.blamed_agent == "question_writer":
+                if active_economy is not None:
+                    for finding in ak_sv.findings:
+                        active_economy.penalize(
+                            "question_writer",
+                            severity=finding.severity,
+                            reason=finding.code,
+                            run_id=effective_run_id,
+                            task_id=finding.task_id,
+                        )
+                bad_q_ids = {f.task_id for f in ak_sv.findings if f.task_id is not None}
+                for q_i, vis in enumerate(visuals):
+                    if not bad_q_ids or vis.task_id in bad_q_ids:
+                        drafts[q_i] = template_fallback_writer.write_template_only(
+                            vis,
+                            fallback_reason=ak_sv.reason,
+                        )
             ak_attempt += 1
+
+        if active_economy is not None and not writer_suspended:
+            active_economy.reward_diversity(
+                "question_writer",
+                tasks=tasks,
+                knobs=active_knobs,
+                preset=difficulty,
+                run_id=effective_run_id,
+            )
 
         write_jsonl(run_dir / "tasks.jsonl", list(tasks))
 
@@ -580,6 +827,7 @@ class MainAgent:
             )
             _log_supervisor_verdict(mr_sv, eval_batch)
             if not mr_sv.approved:
+                _persist_economy_on_halt()
                 raise SupervisorHaltError(mr_sv)
 
         logger.log_handoff(
@@ -650,6 +898,7 @@ class MainAgent:
             if ver_sv.approved:
                 break
             if ver_sv.action in {"pause_pipeline", "escalate_to_human"}:
+                _persist_economy_on_halt()
                 raise SupervisorHaltError(ver_sv)
             ver_attempt += 1
 
@@ -705,12 +954,52 @@ class MainAgent:
             )
             _log_supervisor_verdict(an_sv, analysis)
             if an_sv.approved:
+                if active_economy is not None and not reporter_suspended:
+                    active_economy.reward_pass(
+                        "analyst_reporter",
+                        run_id=effective_run_id,
+                        reason="passed_supervisor_analyst_check",
+                    )
                 break
-            if an_sv.action in {"pause_pipeline", "escalate_to_human"}:
+
+            if active_economy is not None:
+                try:
+                    for finding in an_sv.findings:
+                        active_economy.penalize(
+                            finding.blamed_agent,
+                            severity=finding.severity,
+                            reason=finding.code,
+                            run_id=effective_run_id,
+                            task_id=finding.task_id,
+                        )
+                except EconomyEscalationError as esc_exc:
+                    logger.log_handoff(
+                        from_agent=self.name,
+                        to_agent=self.name,
+                        message_type="EconomyEscalation",
+                        input_obj={"suspended": esc_exc.suspended_agents},
+                        output_obj={"error": str(esc_exc)},
+                        payload={"suspended": esc_exc.suspended_agents},
+                    )
+                    _persist_economy_on_halt()
+                    raise
+
+            rep_suspended_now = (
+                active_economy is not None and active_economy.is_suspended("analyst_reporter")
+            )
+            if an_sv.action in {"pause_pipeline", "escalate_to_human"} and not rep_suspended_now:
+                _persist_economy_on_halt()
                 raise SupervisorHaltError(an_sv)
-            if analysis.reporter_mode == "llm" and isinstance(
+
+            if (analysis.reporter_mode == "llm" or rep_suspended_now) and isinstance(
                 analyst_reporter, HybridAnalystReporter
             ):
+                if rep_suspended_now and active_economy is not None:
+                    active_economy.record_takeover(
+                        "analyst_reporter",
+                        fallback_strategy="deterministic_ci_report",
+                        run_id=effective_run_id,
+                    )
                 analysis = HybridAnalystReporter(llm=None, budget=budget).analyze(
                     verified_batch,
                     agent_mode=resolved_mode,
@@ -724,8 +1013,18 @@ class MainAgent:
                 _log_supervisor_verdict(an_sv2, analysis)
                 if an_sv2.approved:
                     break
+                _persist_economy_on_halt()
                 raise SupervisorHaltError(an_sv2)
             an_attempt += 1
+
+        saved_ledger_path: Path | None = None
+        final_accounts: dict[str, AgentAccountState] | None = None
+        if active_economy is not None:
+            active_economy.finish_round(run_id=effective_run_id)
+            final_accounts = active_economy.snapshot_accounts()
+            active_economy.write_run_ledger(ledger_out_path)
+            saved_ledger_path = ledger_out_path
+            analysis = analysis.model_copy(update={"economy_summary": final_accounts})
 
         logger.log_handoff(
             from_agent=verifier.name,
@@ -772,4 +1071,6 @@ class MainAgent:
             events_path=logger.path,
             analysis_path=analysis_path,
             supervisor_verdicts=supervisor_verdicts,
+            ledger_path=saved_ledger_path,
+            economy_accounts=final_accounts,
         )

@@ -43,6 +43,7 @@ class RunConfig(BaseSettings):
     vault_path: Path = Field(default=Path(".vtf/secrets.vault"))
     cache_path: Path = Field(default=Path(".vtf/cache.sqlite"))
     runs_dir: Path = Field(default=Path("runs"))
+    economy_config_path: Path = Field(default=Path("economy.toml"))
     openai_base_url: str | None = None
     anthropic_base_url: str | None = None
     gemini_base_url: str | None = None

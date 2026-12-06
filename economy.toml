@@ -1,0 +1,31 @@
+initial_budget = 100.0
+initial_reputation = 1.0
+cooldown_turns = 2
+probation_budget = 50.0
+probation_turns = 2
+probation_spot_check_rate = 1.0
+max_simultaneous_suspensions = 1
+
+[rewards]
+pass_check = 5.0
+diversity_bonus_hard = 4.0
+diversity_bonus_medium = 2.0
+diversity_bonus_multi_skill = 3.0
+supervisor_catch_bonus = 5.0
+
+[penalties]
+low = 5.0
+medium = 15.0
+high = 35.0
+critical = 60.0
+self_report_discount = 0.5
+supervisor_missed_error = 30.0
+supervisor_false_alarm = 10.0
+
+[reputation_deltas]
+reward = 0.02
+self_report = -0.02
+penalty_low = -0.03
+penalty_medium = -0.08
+penalty_high = -0.15
+penalty_critical = -0.25

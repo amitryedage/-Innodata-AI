@@ -8,6 +8,7 @@ from rich.table import Table
 
 from vtf.agents import (
     AgentMode,
+    EconomyEngine,
     MainAgent,
     PipelineResult,
     build_supervisor,
@@ -212,6 +213,8 @@ def _execute_pipeline_cli(
     agent_llm: str | None,
     enable_supervisor: bool = True,
     supervisor_llm: str | None = None,
+    enable_economy: bool = False,
+    economy_config: Path | None = None,
 ) -> PipelineResult:
     config = RunConfig()
     resolver = SecretResolver(vault_path=config.vault_path, env_mode=config.env)
@@ -257,7 +260,12 @@ def _execute_pipeline_cli(
         if enable_supervisor
         else None
     )
-    return MainAgent(supervisor=sup).run(
+    econ = (
+        EconomyEngine.from_config_file(economy_config or config.economy_config_path)
+        if enable_economy
+        else None
+    )
+    return MainAgent(supervisor=sup, economy=econ).run(
         family=family,
         skill=skill,
         difficulty=difficulty,
@@ -342,6 +350,14 @@ def run(
         str | None,
         typer.Option("--supervisor-llm", help="Optional LLM for linguistic ambiguity checks"),
     ] = None,
+    economy: Annotated[
+        bool,
+        typer.Option("--economy/--no-economy", help="Enable Level 6 incentive economy"),
+    ] = False,
+    economy_config: Annotated[
+        Path | None,
+        typer.Option("--economy-config", help="Path to economy TOML config file"),
+    ] = None,
 ) -> None:
     if agents:
         try:
@@ -364,6 +380,8 @@ def run(
                 agent_llm=agent_llm,
                 enable_supervisor=supervisor,
                 supervisor_llm=supervisor_llm,
+                enable_economy=economy,
+                economy_config=economy_config,
             )
         except (ValueError, NotImplementedError, VaultError, PermissionError, OSError) as exc:
             console.print(f"[red]{exc}[/red]")
@@ -459,6 +477,14 @@ def pipeline(
         str | None,
         typer.Option("--supervisor-llm", help="Optional LLM for linguistic ambiguity checks"),
     ] = None,
+    economy: Annotated[
+        bool,
+        typer.Option("--economy/--no-economy", help="Enable Level 6 incentive economy"),
+    ] = False,
+    economy_config: Annotated[
+        Path | None,
+        typer.Option("--economy-config", help="Path to economy TOML config file"),
+    ] = None,
 ) -> None:
     try:
         pipeline_res = _execute_pipeline_cli(
@@ -480,11 +506,75 @@ def pipeline(
             agent_llm=agent_llm,
             enable_supervisor=supervisor,
             supervisor_llm=supervisor_llm,
+            enable_economy=economy,
+            economy_config=economy_config,
         )
     except (ValueError, NotImplementedError, VaultError, PermissionError, OSError) as exc:
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
     _print_pipeline_result(pipeline_res)
+
+
+@app.command("economy-experiment")
+def economy_experiment(
+    work_dir: Annotated[
+        Path,
+        typer.Option("--work-dir", help="Output directory for comparison experiment"),
+    ] = Path("runs/economy_experiment"),
+    economy_config: Annotated[
+        Path | None,
+        typer.Option("--economy-config", help="Path to economy TOML config file"),
+    ] = None,
+    n_rounds: Annotated[int, typer.Option("--rounds", help="Number of rounds per arm")] = 5,
+    tasks_per_round: Annotated[
+        int,
+        typer.Option("--tasks-per-round", help="Tasks generated per round"),
+    ] = 4,
+    seed: Annotated[int, typer.Option("--seed", help="Fixed base seed")] = 42,
+) -> None:
+    from vtf.validation import run_economy_comparison_experiment
+
+    config = RunConfig()
+    try:
+        report = run_economy_comparison_experiment(
+            work_dir=work_dir,
+            economy_config_path=economy_config or config.economy_config_path,
+            n_rounds=n_rounds,
+            tasks_per_round=tasks_per_round,
+            seed=seed,
+        )
+    except (ValueError, FileNotFoundError, OSError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+
+    table = Table(title=f"Economy Comparison (seed={report.seed}, N={report.n_tasks})")
+    table.add_column("Arm")
+    table.add_column("Bad Items", justify="right")
+    table.add_column("Bad Rate", justify="right")
+    table.add_column("Suspensions", justify="right")
+    table.add_column("Takeovers", justify="right")
+    table.add_column("Probations", justify="right")
+    table.add_row(
+        "without_economy",
+        str(report.without_economy.bad_items_reaching_models),
+        f"{report.without_economy.bad_item_rate:.1%}",
+        "0",
+        "0",
+        "0",
+    )
+    table.add_row(
+        "with_economy",
+        str(report.with_economy.bad_items_reaching_models),
+        f"{report.with_economy.bad_item_rate:.1%}",
+        str(report.with_economy.suspensions_triggered),
+        str(report.with_economy.takeovers_triggered),
+        str(report.with_economy.probations_entered),
+    )
+    console.print(table)
+    console.print(
+        f"Bad rate reduction: {report.bad_rate_reduction:.1%} | "
+        f"Ledger balanced: {report.ledger_balanced}"
+    )
 
 
 @secrets_app.command("init")

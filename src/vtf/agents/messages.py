@@ -133,6 +133,80 @@ class VerifiedBatch(BaseModel):
     verifier_mode: Literal["code"] = "code"
 
 
+AgentAccountStatus = Literal["active", "suspended", "probation", "escalated"]
+
+
+class AgentAccountState(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    agent: str
+    credits: float
+    reputation: float = Field(ge=0.0, le=2.0)
+    status: AgentAccountStatus = "active"
+    cooldown_remaining: int = Field(ge=0, default=0)
+    probation_remaining: int = Field(ge=0, default=0)
+    rewards_earned: int = Field(ge=0, default=0)
+    penalties_incurred: int = Field(ge=0, default=0)
+    self_reports: int = Field(ge=0, default=0)
+    suspensions_count: int = Field(ge=0, default=0)
+
+
+class LedgerEntry(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    seq: int = Field(ge=1)
+    timestamp: str
+    run_id: str
+    agent: str
+    event_type: Literal[
+        "init",
+        "reward",
+        "diversity_reward",
+        "penalty",
+        "self_report",
+        "suspension",
+        "takeover",
+        "cooldown_tick",
+        "probation_start",
+        "probation_graduate",
+        "supervisor_catch",
+        "supervisor_missed",
+        "supervisor_false_alarm",
+        "escalate_human",
+    ]
+    delta_credits: float
+    balance_after: float
+    delta_reputation: float = 0.0
+    reputation_after: float
+    reason: str
+    task_id: str | None = None
+    severity: Literal["none", "low", "medium", "high", "critical"] = "none"
+    self_reported: bool = False
+    status_after: AgentAccountStatus = "active"
+
+
+class EconomyComparisonMetrics(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    total_tasks: int = Field(ge=0)
+    bad_items_reaching_models: int = Field(ge=0)
+    bad_item_rate: float = Field(ge=0.0, le=1.0)
+    suspensions_triggered: int = Field(ge=0, default=0)
+    takeovers_triggered: int = Field(ge=0, default=0)
+    probations_entered: int = Field(ge=0, default=0)
+
+
+class EconomyComparisonReport(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    seed: int
+    n_tasks: int = Field(ge=1)
+    without_economy: EconomyComparisonMetrics
+    with_economy: EconomyComparisonMetrics
+    bad_rate_reduction: float
+    ledger_balanced: bool
+
+
 class AnalysisReport(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 
@@ -150,6 +224,8 @@ class AnalysisReport(BaseModel):
     failure_modes: dict[str, int] = Field(default_factory=dict)
     narrative: str
     reporter_mode: Literal["code", "llm"] = "code"
+    economy_summary: dict[str, AgentAccountState] | None = None
+    economy_comparison: EconomyComparisonReport | None = None
 
 
 class HandoffEvent(BaseModel):
@@ -204,14 +280,19 @@ class SupervisorVerdict(BaseModel):
 
 __all__ = [
     "DETERMINISTIC_ONLY_ROLES",
+    "AgentAccountState",
+    "AgentAccountStatus",
     "AgentMode",
     "AnalysisReport",
     "AnswerKeyResult",
     "CheckpointStage",
     "DraftQuestion",
+    "EconomyComparisonMetrics",
+    "EconomyComparisonReport",
     "EvalBatch",
     "GeneratedVisual",
     "HandoffEvent",
+    "LedgerEntry",
     "ModelRunSummary",
     "PipelineRole",
     "PlanRequest",
