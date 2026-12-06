@@ -2,6 +2,7 @@ import hashlib
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from datetime import UTC, datetime
 from pathlib import Path
 
@@ -38,7 +39,7 @@ class ResponseCache:
         self.db_path = db_path
         self._lock = threading.Lock()
         self.db_path.parent.mkdir(parents=True, exist_ok=True)
-        with sqlite3.connect(self.db_path) as conn:
+        with closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 """
                 CREATE TABLE IF NOT EXISTS responses (
@@ -51,7 +52,7 @@ class ResponseCache:
             conn.commit()
 
     def get(self, cache_key: str) -> ModelResponse | None:
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn, conn:
             row = conn.execute(
                 "SELECT payload_json FROM responses WHERE cache_key = ?",
                 (cache_key,),
@@ -67,7 +68,7 @@ class ResponseCache:
         stored = response.model_copy(update={"cached": False, "task_id": None})
         payload_json = stored.model_dump_json()
         now = datetime.now(UTC).isoformat()
-        with self._lock, sqlite3.connect(self.db_path) as conn:
+        with self._lock, closing(sqlite3.connect(self.db_path)) as conn, conn:
             conn.execute(
                 """
                 INSERT OR REPLACE INTO responses (cache_key, payload_json, created_at)

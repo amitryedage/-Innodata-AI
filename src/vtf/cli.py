@@ -6,7 +6,13 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from vtf.agents import AgentMode, MainAgent, PipelineResult, has_text_llm_key
+from vtf.agents import (
+    AgentMode,
+    MainAgent,
+    PipelineResult,
+    build_supervisor,
+    has_text_llm_key,
+)
 from vtf.config import RunConfig
 from vtf.generators.difficulty import DifficultyPreset
 from vtf.runner import RunResult, run_benchmark
@@ -204,8 +210,11 @@ def _execute_pipeline_cli(
     max_cost: float | None,
     agent_mode: AgentMode,
     agent_llm: str | None,
+    enable_supervisor: bool = True,
+    supervisor_llm: str | None = None,
 ) -> PipelineResult:
     config = RunConfig()
+    resolver = SecretResolver(vault_path=config.vault_path, env_mode=config.env)
     parsed_models = _parse_models_csv(models)
     active_specs = parsed_models if parsed_models is not None else config.model_specs()
     effective_agent_llm = (config.agent_llm if agent_llm is None else agent_llm).strip()
@@ -215,11 +224,40 @@ def _execute_pipeline_cli(
         if agent_mode == "llm":
             include_agent = True
         elif agent_mode == "auto":
-            include_agent = has_text_llm_key(effective_agent_llm, config=config)
+            include_agent = has_text_llm_key(
+                effective_agent_llm,
+                config=config,
+                secrets=resolver,
+            )
     if include_agent:
         specs_for_hosts.append(effective_agent_llm)
+
+    if supervisor_llm is not None:
+        effective_sup_llm = supervisor_llm.strip()
+    elif include_agent:
+        effective_sup_llm = effective_agent_llm
+    else:
+        effective_sup_llm = ""
+
+    if (
+        enable_supervisor
+        and effective_sup_llm
+        and has_text_llm_key(effective_sup_llm, config=config, secrets=resolver)
+    ):
+        specs_for_hosts.append(effective_sup_llm)
     allowed = _parse_allow_hosts(allow_host, specs_for_hosts)
-    return MainAgent().run(
+    sup = (
+        build_supervisor(
+            config=config,
+            supervisor_llm_spec=effective_sup_llm or None,
+            model_specs=active_specs,
+            secrets=resolver,
+            allowed_hosts=allowed,
+        )
+        if enable_supervisor
+        else None
+    )
+    return MainAgent(supervisor=sup).run(
         family=family,
         skill=skill,
         difficulty=difficulty,
@@ -231,6 +269,7 @@ def _execute_pipeline_cli(
         runs_dir=runs_dir,
         run_id=run_id,
         config=config,
+        secrets=resolver,
         allowed_hosts=allowed,
         use_cache=not no_cache,
         concurrency=concurrency,
@@ -295,6 +334,14 @@ def run(
         str | None,
         typer.Option("--agent-llm", help="Override VTF_AGENT_LLM provider:model_id"),
     ] = None,
+    supervisor: Annotated[
+        bool,
+        typer.Option("--supervisor/--no-supervisor", help="Enable Level 5 Supervisor checks"),
+    ] = True,
+    supervisor_llm: Annotated[
+        str | None,
+        typer.Option("--supervisor-llm", help="Optional LLM for linguistic ambiguity checks"),
+    ] = None,
 ) -> None:
     if agents:
         try:
@@ -315,6 +362,8 @@ def run(
                 max_cost=max_cost,
                 agent_mode=agent_mode,
                 agent_llm=agent_llm,
+                enable_supervisor=supervisor,
+                supervisor_llm=supervisor_llm,
             )
         except (ValueError, NotImplementedError, VaultError, PermissionError, OSError) as exc:
             console.print(f"[red]{exc}[/red]")
@@ -402,6 +451,14 @@ def pipeline(
         str | None,
         typer.Option("--agent-llm", help="Override VTF_AGENT_LLM provider:model_id"),
     ] = None,
+    supervisor: Annotated[
+        bool,
+        typer.Option("--supervisor/--no-supervisor", help="Enable Level 5 Supervisor checks"),
+    ] = True,
+    supervisor_llm: Annotated[
+        str | None,
+        typer.Option("--supervisor-llm", help="Optional LLM for linguistic ambiguity checks"),
+    ] = None,
 ) -> None:
     try:
         pipeline_res = _execute_pipeline_cli(
@@ -421,6 +478,8 @@ def pipeline(
             max_cost=max_cost,
             agent_mode=agent_mode,
             agent_llm=agent_llm,
+            enable_supervisor=supervisor,
+            supervisor_llm=supervisor_llm,
         )
     except (ValueError, NotImplementedError, VaultError, PermissionError, OSError) as exc:
         console.print(f"[red]{exc}[/red]")

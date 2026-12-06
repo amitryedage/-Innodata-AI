@@ -1,7 +1,7 @@
 import json
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, TypeVar
+from typing import Any
 
 from vtf.agents.events import EventLogger
 from vtf.agents.llm import (
@@ -20,6 +20,7 @@ from vtf.agents.messages import (
     GeneratedVisual,
     PlannedItem,
     PlanRequest,
+    SupervisorVerdict,
     TaskPlan,
     VerifiedBatch,
 )
@@ -32,6 +33,7 @@ from vtf.agents.protocols import (
     TaskPlannerAgent,
     VerifierAgent,
 )
+from vtf.agents.supervisor import SupervisorAgent, SupervisorHaltError
 from vtf.agents.workers import (
     AgentBudget,
     CodeAnswerKeyBuilder,
@@ -51,10 +53,7 @@ from vtf.secrets.redact import redact_structure
 from vtf.secrets.resolver import SecretResolver
 
 
-TModelItem = TypeVar("TModelItem", ModelResponse, Verdict)
-
-
-def _align_model_items(
+def _align_model_items[TModelItem: (ModelResponse, Verdict)](
     *,
     by_model: dict[str, list[TModelItem]],
     model_specs: list[str],
@@ -102,6 +101,7 @@ class PipelineResult:
     analysis: AnalysisReport
     events_path: Path
     analysis_path: Path
+    supervisor_verdicts: list[SupervisorVerdict] = field(default_factory=list)
 
 
 class MainAgent:
@@ -117,6 +117,7 @@ class MainAgent:
         model_runner: ModelRunnerAgent | None = None,
         verifier: VerifierAgent | None = None,
         analyst_reporter: AnalystReporterAgent | None = None,
+        supervisor: SupervisorAgent | None = None,
     ) -> None:
         self._planner = planner
         self._image_generator = image_generator
@@ -125,6 +126,7 @@ class MainAgent:
         self._model_runner = model_runner
         self._verifier = verifier
         self._analyst_reporter = analyst_reporter
+        self._supervisor = supervisor
 
     @staticmethod
     def assert_llm_takeover_allowed(role: str) -> None:
@@ -200,6 +202,7 @@ class MainAgent:
         agent_llm: str | None = None,
         agent_takeover_writer: bool = True,
         agent_takeover_reporter: bool = True,
+        supervisor: SupervisorAgent | None = None,
     ) -> PipelineResult:
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
@@ -244,6 +247,28 @@ class MainAgent:
 
         logger = EventLogger(run_dir / "events.jsonl", effective_run_id)
         budget = AgentBudget(effective_max_cost)
+        active_supervisor = supervisor if supervisor is not None else self._supervisor
+        supervisor_verdicts: list[SupervisorVerdict] = []
+
+        def _log_supervisor_verdict(verdict: SupervisorVerdict, input_obj: Any) -> None:
+            assert active_supervisor is not None
+            supervisor_verdicts.append(verdict)
+            logger.log_handoff(
+                from_agent=active_supervisor.name,
+                to_agent=self.name,
+                message_type="SupervisorVerdict",
+                input_obj=input_obj,
+                output_obj=verdict,
+                payload={
+                    "stage": verdict.stage,
+                    "action": verdict.action,
+                    "approved": verdict.approved,
+                    "reason": verdict.reason,
+                    "blamed_agent": verdict.blamed_agent,
+                    "finding_count": len(verdict.findings),
+                    "spot_checked_task_ids": verdict.spot_checked_task_ids,
+                },
+            )
 
         planner: TaskPlannerAgent = self._planner or CodeTaskPlanner()
         image_generator: ImageGeneratorAgent = self._image_generator or CodeImageGenerator()
@@ -327,39 +352,55 @@ class MainAgent:
                 payload={"item": item.model_dump(mode="json")},
             )
 
-        raw_visuals: list[GeneratedVisual] = image_generator.generate(plan, run_dir=run_dir)
-        visual_by_id: dict[str, GeneratedVisual] = {}
-        for v in raw_visuals:
-            if v.task_id in visual_by_id:
-                raise ValueError(f"Duplicate task_id in GeneratedVisuals: {v.task_id!r}")
-            visual_by_id[v.task_id] = v
-        if set(visual_by_id) != set(item_by_id):
-            raise ValueError("ImageGenerator output task_ids do not match TaskPlan items")
-        visuals = [visual_by_id[item.task_id] for item in plan.items]
+        gen_attempt = 0
+        while True:
+            raw_visuals: list[GeneratedVisual] = image_generator.generate(plan, run_dir=run_dir)
+            visual_by_id: dict[str, GeneratedVisual] = {}
+            for v in raw_visuals:
+                if v.task_id in visual_by_id:
+                    raise ValueError(f"Duplicate task_id in GeneratedVisuals: {v.task_id!r}")
+                visual_by_id[v.task_id] = v
+            if set(visual_by_id) != set(item_by_id):
+                raise ValueError("ImageGenerator output task_ids do not match TaskPlan items")
+            visuals = [visual_by_id[item.task_id] for item in plan.items]
 
-        for visual in visuals:
-            src_item = item_by_id[visual.task_id]
-            logger.log_handoff(
-                from_agent=planner.name,
-                to_agent=image_generator.name,
-                message_type="GeneratedVisual",
-                task_id=visual.task_id,
-                input_obj=src_item,
-                output_obj=visual,
-                payload={
-                    "image_path": visual.image_path,
-                    "image_sha256": visual.image_sha256,
-                    "family": visual.family,
-                    "skill": visual.skill,
-                    "seed": visual.seed,
-                    "difficulty": visual.difficulty,
-                },
+            for visual in visuals:
+                src_item = item_by_id[visual.task_id]
+                logger.log_handoff(
+                    from_agent=planner.name,
+                    to_agent=image_generator.name,
+                    message_type="GeneratedVisual",
+                    task_id=visual.task_id,
+                    input_obj=src_item,
+                    output_obj=visual,
+                    payload={
+                        "image_path": visual.image_path,
+                        "image_sha256": visual.image_sha256,
+                        "family": visual.family,
+                        "skill": visual.skill,
+                        "seed": visual.seed,
+                        "difficulty": visual.difficulty,
+                    },
+                )
+            if active_supervisor is None:
+                break
+            gen_sv = active_supervisor.check_generator(
+                plan,
+                visuals,
+                run_dir=run_dir,
+                retry_count=gen_attempt,
             )
+            _log_supervisor_verdict(gen_sv, visuals)
+            if gen_sv.approved:
+                break
+            if gen_sv.action in {"pause_pipeline", "escalate_to_human"}:
+                raise SupervisorHaltError(gen_sv)
+            gen_attempt += 1
 
-        tasks: list[Task] = []
         template_fallback_writer = TemplateAndLLMQuestionWriter()
+        drafts: list[DraftQuestion] = []
         for visual in visuals:
-            draft: DraftQuestion = question_writer.write(visual)
+            draft = question_writer.write(visual)
             logger.log_handoff(
                 from_agent=image_generator.name,
                 to_agent=question_writer.name,
@@ -375,60 +416,137 @@ class MainAgent:
                     "question": draft.question,
                 },
             )
+            drafts.append(draft)
 
-            ak_result: AnswerKeyResult
-            try:
-                ak_result = answer_key_builder.build(visual, draft)
-            except ValueError as exc:
-                if draft.question_mode != "llm":
-                    raise
+        if active_supervisor is not None:
+            qw_attempt = 0
+            while True:
+                qw_sv = active_supervisor.check_question_writer(
+                    visuals,
+                    drafts,
+                    model_specs=model_specs,
+                    retry_count=qw_attempt,
+                    budget=budget,
+                )
+                _log_supervisor_verdict(qw_sv, drafts)
+                if qw_sv.approved:
+                    break
+                if qw_sv.action in {"pause_pipeline", "escalate_to_human"}:
+                    raise SupervisorHaltError(qw_sv)
+                if qw_sv.blamed_agent == "image_generator":
+                    raise SupervisorHaltError(qw_sv.model_copy(update={"action": "pause_pipeline"}))
+
+                bad_ids = {f.task_id for f in qw_sv.findings if f.task_id is not None}
+                updated_drafts: list[DraftQuestion] = []
+                for _idx, (visual, current_draft) in enumerate(zip(visuals, drafts, strict=True)):
+                    if bad_ids and visual.task_id not in bad_ids:
+                        updated_drafts.append(current_draft)
+                        continue
+                    if (
+                        current_draft.question_mode == "llm"
+                        and hasattr(question_writer, "write_template_only")
+                    ):
+                        new_draft = question_writer.write_template_only(
+                            visual,
+                            fallback_reason=qw_sv.reason,
+                        )
+                    else:
+                        new_draft = question_writer.write(visual)
+                    logger.log_handoff(
+                        from_agent=self.name,
+                        to_agent=question_writer.name,
+                        message_type="DraftQuestion",
+                        task_id=visual.task_id,
+                        input_obj=visual,
+                        output_obj=new_draft,
+                        payload={
+                            "template_id": new_draft.template_id,
+                            "question_mode": new_draft.question_mode,
+                            "cache_hit": new_draft.cache_hit,
+                            "fallback_reason": new_draft.fallback_reason,
+                            "question": new_draft.question,
+                        },
+                    )
+                    updated_drafts.append(new_draft)
+                drafts = updated_drafts
+                qw_attempt += 1
+
+        def _build_all_tasks(cur_drafts: list[DraftQuestion]) -> list[Task]:
+            built: list[Task] = []
+            for idx, (visual, draft) in enumerate(zip(visuals, cur_drafts, strict=True)):
+                ak_result: AnswerKeyResult
+                try:
+                    ak_result = answer_key_builder.build(visual, draft)
+                except ValueError as exc:
+                    if draft.question_mode != "llm":
+                        raise
+                    logger.log_handoff(
+                        from_agent=answer_key_builder.name,
+                        to_agent=self.name,
+                        message_type="ConflictDetected",
+                        task_id=visual.task_id,
+                        input_obj=draft,
+                        output_obj={"error": str(exc), "resolution": "fallback_to_template"},
+                        payload={"error": str(exc), "resolution": "fallback_to_template"},
+                    )
+                    draft = template_fallback_writer.write_template_only(
+                        visual,
+                        fallback_reason="answer_leakage",
+                    )
+                    cur_drafts[idx] = draft
+                    logger.log_handoff(
+                        from_agent=self.name,
+                        to_agent=question_writer.name,
+                        message_type="DraftQuestion",
+                        task_id=visual.task_id,
+                        input_obj=visual,
+                        output_obj=draft,
+                        payload={
+                            "template_id": draft.template_id,
+                            "question_mode": draft.question_mode,
+                            "cache_hit": False,
+                            "fallback_reason": draft.fallback_reason,
+                            "question": draft.question,
+                        },
+                    )
+                    ak_result = answer_key_builder.build(visual, draft)
+
+                if ak_result.solver_mode != "code":
+                    raise ValueError("AnswerKeyBuilder must run in deterministic code mode")
+
                 logger.log_handoff(
-                    from_agent=answer_key_builder.name,
-                    to_agent=self.name,
-                    message_type="ConflictDetected",
+                    from_agent=question_writer.name,
+                    to_agent=answer_key_builder.name,
+                    message_type="AnswerKeyResult",
                     task_id=visual.task_id,
                     input_obj=draft,
-                    output_obj={"error": str(exc), "resolution": "fallback_to_template"},
-                    payload={"error": str(exc), "resolution": "fallback_to_template"},
-                )
-                draft = template_fallback_writer.write_template_only(
-                    visual,
-                    fallback_reason="answer_leakage",
-                )
-                logger.log_handoff(
-                    from_agent=self.name,
-                    to_agent=question_writer.name,
-                    message_type="DraftQuestion",
-                    task_id=visual.task_id,
-                    input_obj=visual,
-                    output_obj=draft,
+                    output_obj=ak_result,
                     payload={
-                        "template_id": draft.template_id,
-                        "question_mode": draft.question_mode,
-                        "cache_hit": False,
-                        "fallback_reason": draft.fallback_reason,
-                        "question": draft.question,
+                        "solver_mode": ak_result.solver_mode,
+                        "answer_type": ak_result.task.answer_type,
+                        "correct_answer": ak_result.task.correct_answer,
                     },
                 )
-                ak_result = answer_key_builder.build(visual, draft)
+                built.append(ak_result.task)
+            return built
 
-            if ak_result.solver_mode != "code":
-                raise ValueError("AnswerKeyBuilder must run in deterministic code mode")
-
-            logger.log_handoff(
-                from_agent=question_writer.name,
-                to_agent=answer_key_builder.name,
-                message_type="AnswerKeyResult",
-                task_id=visual.task_id,
-                input_obj=draft,
-                output_obj=ak_result,
-                payload={
-                    "solver_mode": ak_result.solver_mode,
-                    "answer_type": ak_result.task.answer_type,
-                    "correct_answer": ak_result.task.correct_answer,
-                },
+        ak_attempt = 0
+        while True:
+            tasks = _build_all_tasks(drafts)
+            if active_supervisor is None:
+                break
+            ak_sv = active_supervisor.check_key_builder(
+                visuals,
+                drafts,
+                tasks,
+                retry_count=ak_attempt,
             )
-            tasks.append(ak_result.task)
+            _log_supervisor_verdict(ak_sv, tasks)
+            if ak_sv.approved:
+                break
+            if ak_sv.action in {"pause_pipeline", "escalate_to_human"}:
+                raise SupervisorHaltError(ak_sv)
+            ak_attempt += 1
 
         write_jsonl(run_dir / "tasks.jsonl", list(tasks))
 
@@ -451,6 +569,19 @@ class MainAgent:
         )
 
         eval_batch = eval_batch.model_copy(update={"responses_by_model": aligned_responses})
+        if active_supervisor is not None:
+            uniform_settings = cfg.inference_params().model_dump()
+            settings_by_model = {spec: uniform_settings for spec in model_specs}
+            mr_sv = active_supervisor.check_model_runner(
+                tasks,
+                eval_batch,
+                expected_models=model_specs,
+                settings_by_model=settings_by_model,
+            )
+            _log_supervisor_verdict(mr_sv, eval_batch)
+            if not mr_sv.approved:
+                raise SupervisorHaltError(mr_sv)
+
         logger.log_handoff(
             from_agent=answer_key_builder.name,
             to_agent=model_runner.name,
@@ -493,18 +624,34 @@ class MainAgent:
                 },
             )
 
-        verified_batch = verifier.verify(eval_batch)
-        if verified_batch.verifier_mode != "code":
-            raise ValueError("Verifier must run in deterministic code mode")
+        ver_attempt = 0
+        while True:
+            verified_batch = verifier.verify(eval_batch)
+            if verified_batch.verifier_mode != "code":
+                raise ValueError("Verifier must run in deterministic code mode")
 
-        aligned_verdicts = _align_model_items(
-            by_model=verified_batch.verdicts_by_model,
-            model_specs=model_specs,
-            tasks=tasks,
-            stage_name="VerifiedBatch",
-        )
-
-        verified_batch = verified_batch.model_copy(update={"verdicts_by_model": aligned_verdicts})
+            aligned_verdicts = _align_model_items(
+                by_model=verified_batch.verdicts_by_model,
+                model_specs=model_specs,
+                tasks=tasks,
+                stage_name="VerifiedBatch",
+            )
+            verified_batch = verified_batch.model_copy(
+                update={"verdicts_by_model": aligned_verdicts}
+            )
+            if active_supervisor is None:
+                break
+            ver_sv = active_supervisor.check_verifier(
+                eval_batch,
+                verified_batch,
+                retry_count=ver_attempt,
+            )
+            _log_supervisor_verdict(ver_sv, verified_batch)
+            if ver_sv.approved:
+                break
+            if ver_sv.action in {"pause_pipeline", "escalate_to_human"}:
+                raise SupervisorHaltError(ver_sv)
+            ver_attempt += 1
 
         verdicts_flat: list[Verdict] = []
         for spec in model_specs:
@@ -542,11 +689,44 @@ class MainAgent:
             },
         )
 
-        analysis = analyst_reporter.analyze(
-            verified_batch,
-            agent_mode=resolved_mode,
-            agent_llm=active_agent_llm,
-        )
+        an_attempt = 0
+        while True:
+            analysis = analyst_reporter.analyze(
+                verified_batch,
+                agent_mode=resolved_mode,
+                agent_llm=active_agent_llm,
+            )
+            if active_supervisor is None:
+                break
+            an_sv = active_supervisor.check_analyst(
+                verified_batch,
+                analysis,
+                retry_count=an_attempt,
+            )
+            _log_supervisor_verdict(an_sv, analysis)
+            if an_sv.approved:
+                break
+            if an_sv.action in {"pause_pipeline", "escalate_to_human"}:
+                raise SupervisorHaltError(an_sv)
+            if analysis.reporter_mode == "llm" and isinstance(
+                analyst_reporter, HybridAnalystReporter
+            ):
+                analysis = HybridAnalystReporter(llm=None, budget=budget).analyze(
+                    verified_batch,
+                    agent_mode=resolved_mode,
+                    agent_llm=active_agent_llm,
+                )
+                an_sv2 = active_supervisor.check_analyst(
+                    verified_batch,
+                    analysis,
+                    retry_count=an_attempt + 1,
+                )
+                _log_supervisor_verdict(an_sv2, analysis)
+                if an_sv2.approved:
+                    break
+                raise SupervisorHaltError(an_sv2)
+            an_attempt += 1
+
         logger.log_handoff(
             from_agent=verifier.name,
             to_agent=analyst_reporter.name,
@@ -591,4 +771,5 @@ class MainAgent:
             analysis=analysis,
             events_path=logger.path,
             analysis_path=analysis_path,
+            supervisor_verdicts=supervisor_verdicts,
         )

@@ -143,6 +143,8 @@ class AnalysisReport(BaseModel):
     total_cost_usd: float = Field(ge=0.0)
     agent_cost_usd: float = Field(ge=0.0, default=0.0)
     summaries: list[ModelRunSummary]
+    confidence_intervals: dict[str, tuple[float, float]] = Field(default_factory=dict)
+    sample_size_warnings: list[str] = Field(default_factory=list)
     family_breakdown: dict[str, dict[str, float]] = Field(default_factory=dict)
     skill_breakdown: dict[str, dict[str, float]] = Field(default_factory=dict)
     failure_modes: dict[str, int] = Field(default_factory=dict)
@@ -165,11 +167,47 @@ class HandoffEvent(BaseModel):
     payload: dict[str, Any] = Field(default_factory=dict)
 
 
+SupervisorAction = Literal["approve", "reject_with_reason", "pause_pipeline", "escalate_to_human"]
+CheckpointStage = Literal[
+    "generator",
+    "question_writer",
+    "key_builder",
+    "model_runner",
+    "verifier",
+    "analyst",
+]
+
+
+class RejectionFinding(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    code: str
+    blamed_agent: str
+    severity: Literal["low", "medium", "high", "critical"]
+    layer: Literal["hard_rules", "sanity", "spot_check", "llm_judgment"]
+    task_id: str | None = None
+    message: str
+
+
+class SupervisorVerdict(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    stage: CheckpointStage
+    action: SupervisorAction
+    approved: bool
+    findings: list[RejectionFinding] = Field(default_factory=list)
+    reason: str | None = None
+    blamed_agent: str | None = None
+    spot_checked_task_ids: list[str] = Field(default_factory=list)
+    layers_executed: list[str] = Field(default_factory=list)
+
+
 __all__ = [
     "DETERMINISTIC_ONLY_ROLES",
     "AgentMode",
     "AnalysisReport",
     "AnswerKeyResult",
+    "CheckpointStage",
     "DraftQuestion",
     "EvalBatch",
     "GeneratedVisual",
@@ -178,6 +216,9 @@ __all__ = [
     "PipelineRole",
     "PlanRequest",
     "PlannedItem",
+    "RejectionFinding",
+    "SupervisorAction",
+    "SupervisorVerdict",
     "TaskPlan",
     "VerifiedBatch",
     "VisualBatch",

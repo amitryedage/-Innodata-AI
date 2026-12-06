@@ -1,5 +1,6 @@
 import hashlib
 import json
+import math
 import re
 from pathlib import Path
 from typing import Any
@@ -53,7 +54,7 @@ def _contains_token(candidate: str, token: str, *, numeric: bool = False) -> boo
     if not token:
         return True
     if numeric:
-        return re.search(rf"(?<![\d.]){re.escape(token)}(?![\d.])", candidate) is not None
+        return re.search(rf"(?<![\d.]){re.escape(token)}(?!(?:\d|\.\d))", candidate) is not None
     return (
         re.search(
             rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
@@ -195,6 +196,22 @@ def _validate_rewritten_question(visual: GeneratedVisual, candidate: str) -> str
             return f"missing_numeric:{token}"
 
     return None
+
+
+def wilson_confidence_interval(
+    correct: int,
+    total: int,
+    *,
+    z: float = 1.959963984540054,
+) -> tuple[float, float]:
+    if total <= 0:
+        return (0.0, 0.0)
+    p_hat = correct / total
+    z2 = z * z
+    denom = 1.0 + z2 / total
+    center = (p_hat + z2 / (2.0 * total)) / denom
+    margin = (z * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * total)) / total)) / denom
+    return (round(max(0.0, center - margin), 4), round(min(1.0, center + margin), 4))
 
 
 class AgentBudget:
@@ -593,6 +610,42 @@ class CodeVerifier:
         )
 
 
+def compute_group_breakdowns(
+    tasks: list[Task],
+    verdicts_by_model: dict[str, list[Verdict]],
+) -> tuple[dict[str, dict[str, float]], dict[str, dict[str, float]], dict[str, int]]:
+    task_by_id = {t.task_id: t for t in tasks}
+    family_counts: dict[str, tuple[int, int]] = {}
+    skill_counts: dict[str, tuple[int, int]] = {}
+    failure_modes: dict[str, int] = {
+        "incorrect": 0,
+        "refused": 0,
+        "unparseable": 0,
+        "error": 0,
+    }
+    for verdicts in verdicts_by_model.values():
+        for v in verdicts:
+            task = task_by_id.get(v.task_id)
+            if task is not None:
+                f_ok, f_tot = family_counts.get(task.family, (0, 0))
+                family_counts[task.family] = (f_ok + (1 if v.correct else 0), f_tot + 1)
+                s_ok, s_tot = skill_counts.get(task.skill, (0, 0))
+                skill_counts[task.skill] = (s_ok + (1 if v.correct else 0), s_tot + 1)
+            if v.outcome in failure_modes:
+                failure_modes[v.outcome] += 1
+    family_breakdown = {
+        fam: {"correct": float(ok), "total": float(tot), "accuracy": round(ok / tot, 4)}
+        for fam, (ok, tot) in sorted(family_counts.items())
+        if tot > 0
+    }
+    skill_breakdown = {
+        sk: {"correct": float(ok), "total": float(tot), "accuracy": round(ok / tot, 4)}
+        for sk, (ok, tot) in sorted(skill_counts.items())
+        if tot > 0
+    }
+    return family_breakdown, skill_breakdown, failure_modes
+
+
 class HybridAnalystReporter:
     name = "analyst_reporter"
 
@@ -614,54 +667,39 @@ class HybridAnalystReporter:
         agent_mode: str,
         agent_llm: str,
     ) -> AnalysisReport:
-        task_by_id = {t.task_id: t for t in verified.tasks}
-        family_counts: dict[str, tuple[int, int]] = {}
-        skill_counts: dict[str, tuple[int, int]] = {}
-        failure_modes: dict[str, int] = {
-            "incorrect": 0,
-            "refused": 0,
-            "unparseable": 0,
-            "error": 0,
-        }
-
-        for verdicts in verified.verdicts_by_model.values():
-            for v in verdicts:
-                task = task_by_id.get(v.task_id)
-                if task is not None:
-                    f_ok, f_tot = family_counts.get(task.family, (0, 0))
-                    family_counts[task.family] = (f_ok + (1 if v.correct else 0), f_tot + 1)
-                    s_ok, s_tot = skill_counts.get(task.skill, (0, 0))
-                    skill_counts[task.skill] = (s_ok + (1 if v.correct else 0), s_tot + 1)
-                if v.outcome in failure_modes:
-                    failure_modes[v.outcome] += 1
-
-        family_breakdown = {
-            fam: {"correct": float(ok), "total": float(tot), "accuracy": round(ok / tot, 4)}
-            for fam, (ok, tot) in sorted(family_counts.items())
-            if tot > 0
-        }
-        skill_breakdown = {
-            sk: {"correct": float(ok), "total": float(tot), "accuracy": round(ok / tot, 4)}
-            for sk, (ok, tot) in sorted(skill_counts.items())
-            if tot > 0
-        }
+        family_breakdown, skill_breakdown, failure_modes = compute_group_breakdowns(
+            verified.tasks,
+            verified.verdicts_by_model,
+        )
         model_cost = round(sum(s.total_cost_usd for s in verified.summaries), 6)
-
-        model_parts = [
-            f"{s.model_spec}={s.correct}/{s.total} ({s.accuracy:.1%})"
-            for s in verified.summaries
-        ]
+        confidence_intervals: dict[str, tuple[float, float]] = {}
+        sample_size_warnings: list[str] = []
+        model_parts: list[str] = []
+        for s in verified.summaries:
+            ci_lo, ci_hi = wilson_confidence_interval(s.correct, s.total)
+            confidence_intervals[s.model_spec] = (ci_lo, ci_hi)
+            if s.total < 20:
+                sample_size_warnings.append(
+                    f"{s.model_spec}: small sample n={s.total} (<20); wide CI"
+                )
+            model_parts.append(
+                f"{s.model_spec}={s.correct}/{s.total} "
+                f"({s.accuracy:.1%}, 95% CI [{ci_lo:.1%}, {ci_hi:.1%}])"
+            )
 
         narrative = (
             f"Evaluated {len(verified.tasks)} tasks across {len(verified.summaries)} model(s): "
             f"{', '.join(model_parts)}. Total cost ${model_cost:.4f}."
         )
+        if sample_size_warnings:
+            narrative += f" Note: {len(sample_size_warnings)} cell(s) have n<20."
         reporter_mode = "code"
         if self._llm is not None and not (self._budget is not None and self._budget.exhausted()):
             prompt = (
                 f"Run {verified.run_id}, total_tasks={len(verified.tasks)}, "
                 f"models={model_parts}, families={family_breakdown}, "
-                f"skills={skill_breakdown}, failures={failure_modes}, cost=${model_cost:.4f}."
+                f"skills={skill_breakdown}, failures={failure_modes}, "
+                f"confidence_intervals={confidence_intervals}, cost=${model_cost:.4f}."
             )
             resp = self._llm.ask_text(prompt, system=ANALYST_SYSTEM, params=self._params)
             if self._budget is not None and not resp.cached:
@@ -685,6 +723,8 @@ class HybridAnalystReporter:
             total_cost_usd=total_cost,
             agent_cost_usd=agent_cost,
             summaries=verified.summaries,
+            confidence_intervals=confidence_intervals,
+            sample_size_warnings=sample_size_warnings,
             family_breakdown=family_breakdown,
             skill_breakdown=skill_breakdown,
             failure_modes=failure_modes,
