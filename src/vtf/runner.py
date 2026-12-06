@@ -377,6 +377,25 @@ def run_benchmark(
     write_jsonl(run_dir / "responses.jsonl", list(responses))
     write_jsonl(run_dir / "verdicts.jsonl", list(verdicts))
 
+    from vtf.reporting import RunMeta, save_run_meta
+
+    save_run_meta(
+        run_dir,
+        RunMeta(
+            run_id=effective_run_id,
+            run_kind="benchmark",
+            created_at=datetime.now(UTC).isoformat(),
+            seed=active_seed,
+            n_tasks=len(tasks),
+            models=list(model_specs),
+            families=_parse_csv_filter(family),
+            skills=_parse_csv_filter(skill),
+            difficulty_preset=difficulty,
+            knobs=active_knobs.model_dump(mode="json"),
+            artifacts=["tasks.jsonl", "responses.jsonl", "verdicts.jsonl", "run_meta.json"],
+        ),
+    )
+
     return RunResult(
         run_id=effective_run_id,
         run_dir=run_dir,

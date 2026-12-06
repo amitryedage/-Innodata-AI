@@ -11,6 +11,13 @@ from vtf.schemas import (
     ToleranceMode,
     Verdict,
 )
+from vtf.stats import (
+    CellStat,
+    DiagnosisReport,
+    McNemarResult,
+    ModelDiagnosis,
+    SanityCheckReport,
+)
 
 AgentMode = Literal["template", "llm", "auto"]
 PipelineRole = Literal[
@@ -219,13 +226,19 @@ class AnalysisReport(BaseModel):
     summaries: list[ModelRunSummary]
     confidence_intervals: dict[str, tuple[float, float]] = Field(default_factory=dict)
     sample_size_warnings: list[str] = Field(default_factory=list)
+    cell_stats: list[CellStat] = Field(default_factory=list)
+    mcnemar_comparisons: list[McNemarResult] = Field(default_factory=list)
     family_breakdown: dict[str, dict[str, float]] = Field(default_factory=dict)
     skill_breakdown: dict[str, dict[str, float]] = Field(default_factory=dict)
     failure_modes: dict[str, int] = Field(default_factory=dict)
+    error_taxonomy: dict[str, int] = Field(default_factory=dict)
     narrative: str
     reporter_mode: Literal["code", "llm"] = "code"
     economy_summary: dict[str, AgentAccountState] | None = None
     economy_comparison: EconomyComparisonReport | None = None
+    sanity_report: SanityCheckReport | None = None
+    model_diagnoses: list[ModelDiagnosis] = Field(default_factory=list)
+    diagnosis_report: DiagnosisReport | None = None
 
 
 class HandoffEvent(BaseModel):
@@ -285,7 +298,9 @@ __all__ = [
     "AgentMode",
     "AnalysisReport",
     "AnswerKeyResult",
+    "CellStat",
     "CheckpointStage",
+    "DiagnosisReport",
     "DraftQuestion",
     "EconomyComparisonMetrics",
     "EconomyComparisonReport",
@@ -293,11 +308,14 @@ __all__ = [
     "GeneratedVisual",
     "HandoffEvent",
     "LedgerEntry",
+    "McNemarResult",
+    "ModelDiagnosis",
     "ModelRunSummary",
     "PipelineRole",
     "PlanRequest",
     "PlannedItem",
     "RejectionFinding",
+    "SanityCheckReport",
     "SupervisorAction",
     "SupervisorVerdict",
     "TaskPlan",

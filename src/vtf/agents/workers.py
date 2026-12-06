@@ -1,6 +1,5 @@
 import hashlib
 import json
-import math
 import re
 from pathlib import Path
 from typing import Any
@@ -31,6 +30,12 @@ from vtf.runner import evaluate_tasks
 from vtf.schemas import ModelResponse, Task, Verdict
 from vtf.secrets.redact import redact_text
 from vtf.secrets.resolver import SecretResolver
+from vtf.stats import (
+    classify_task_error,
+    compare_all_models_mcnemar,
+    compute_cell_stats,
+)
+from vtf.stats import wilson_confidence_interval as wilson_confidence_interval
 from vtf.verifier import is_refusal_response, verify_task
 
 QUESTION_REWRITE_SYSTEM = (
@@ -196,22 +201,6 @@ def _validate_rewritten_question(visual: GeneratedVisual, candidate: str) -> str
             return f"missing_numeric:{token}"
 
     return None
-
-
-def wilson_confidence_interval(
-    correct: int,
-    total: int,
-    *,
-    z: float = 1.959963984540054,
-) -> tuple[float, float]:
-    if total <= 0:
-        return (0.0, 0.0)
-    p_hat = correct / total
-    z2 = z * z
-    denom = 1.0 + z2 / total
-    center = (p_hat + z2 / (2.0 * total)) / denom
-    margin = (z * math.sqrt((p_hat * (1.0 - p_hat) + z2 / (4.0 * total)) / total)) / denom
-    return (round(max(0.0, center - margin), 4), round(min(1.0, center + margin), 4))
 
 
 class AgentBudget:
@@ -671,6 +660,21 @@ class HybridAnalystReporter:
             verified.tasks,
             verified.verdicts_by_model,
         )
+        cell_stats = compute_cell_stats(verified.tasks, verified.verdicts_by_model)
+        mcnemar_comparisons = compare_all_models_mcnemar(
+            verified.tasks,
+            verified.verdicts_by_model,
+        )
+        task_by_id = {t.task_id: t for t in verified.tasks}
+        error_taxonomy: dict[str, int] = {}
+        for verdicts in verified.verdicts_by_model.values():
+            for v in verdicts:
+                task = task_by_id.get(v.task_id)
+                if task is None:
+                    continue
+                cat = classify_task_error(task, v)
+                if cat is not None:
+                    error_taxonomy[cat] = error_taxonomy.get(cat, 0) + 1
         model_cost = round(sum(s.total_cost_usd for s in verified.summaries), 6)
         confidence_intervals: dict[str, tuple[float, float]] = {}
         sample_size_warnings: list[str] = []
@@ -725,9 +729,12 @@ class HybridAnalystReporter:
             summaries=verified.summaries,
             confidence_intervals=confidence_intervals,
             sample_size_warnings=sample_size_warnings,
+            cell_stats=cell_stats,
+            mcnemar_comparisons=mcnemar_comparisons,
             family_breakdown=family_breakdown,
             skill_breakdown=skill_breakdown,
             failure_modes=failure_modes,
+            error_taxonomy=error_taxonomy,
             narrative=narrative,
             reporter_mode=resolved_reporter,
         )

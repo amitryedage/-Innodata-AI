@@ -56,6 +56,7 @@ from vtf.runner import _allocate_run_dir, _parse_csv_filter
 from vtf.schemas import ModelResponse, Task, Verdict, write_jsonl
 from vtf.secrets.redact import redact_structure
 from vtf.secrets.resolver import SecretResolver
+from vtf.stats import SanityCheckReport, SanityValidationError
 
 
 def _align_model_items[TModelItem: (ModelResponse, Verdict)](
@@ -109,6 +110,7 @@ class PipelineResult:
     supervisor_verdicts: list[SupervisorVerdict] = field(default_factory=list)
     ledger_path: Path | None = None
     economy_accounts: dict[str, AgentAccountState] | None = None
+    sanity_report: SanityCheckReport | None = None
 
 
 class MainAgent:
@@ -213,6 +215,9 @@ class MainAgent:
         agent_takeover_reporter: bool = True,
         supervisor: SupervisorAgent | None = None,
         economy: EconomyEngine | None = None,
+        run_sanity_checks: bool = True,
+        block_on_sanity_failure: bool = True,
+        spot_check_n: int = 0,
     ) -> PipelineResult:
         if n < 1:
             raise ValueError(f"n must be >= 1, got {n}")
@@ -1026,6 +1031,50 @@ class MainAgent:
             saved_ledger_path = ledger_out_path
             analysis = analysis.model_copy(update={"economy_summary": final_accounts})
 
+        from vtf.validation.diagnosis import diagnose_models
+
+        model_diagnoses = diagnose_models(tasks, aligned_verdicts)
+        analysis = analysis.model_copy(update={"model_diagnoses": model_diagnoses})
+
+        sanity_report: SanityCheckReport | None = None
+        if run_sanity_checks:
+            from vtf.validation.baselines import validate_task_batch
+
+            sanity_report = validate_task_batch(
+                tasks,
+                run_id=effective_run_id,
+                verdicts_by_model=aligned_verdicts,
+                seed=active_seed,
+                spot_check_dir=run_dir if spot_check_n > 0 else None,
+                spot_check_n=spot_check_n,
+                block_on_failure=False,
+            )
+            sanity_path = run_dir / "sanity_report.json"
+            sanity_path.write_text(
+                json.dumps(
+                    redact_structure(sanity_report.model_dump(mode="json")),
+                    indent=2,
+                    allow_nan=False,
+                ),
+                encoding="utf-8",
+            )
+            logger.log_handoff(
+                from_agent=verifier.name,
+                to_agent=self.name,
+                message_type="SanityCheck",
+                input_obj={"n_tasks": len(tasks)},
+                output_obj=sanity_report,
+                payload={
+                    "valid": sanity_report.valid,
+                    "blocked_report": sanity_report.blocked_report,
+                    "failing_components": sanity_report.failing_components,
+                },
+            )
+            analysis = analysis.model_copy(update={"sanity_report": sanity_report})
+            if block_on_sanity_failure and not sanity_report.valid:
+                _persist_economy_on_halt()
+                raise SanityValidationError(sanity_report)
+
         logger.log_handoff(
             from_agent=verifier.name,
             to_agent=analyst_reporter.name,
@@ -1058,6 +1107,44 @@ class MainAgent:
             encoding="utf-8",
         )
 
+        from datetime import UTC, datetime
+
+        from vtf.reporting import RunMeta, build_run_report, save_run_meta
+
+        artifacts_list = [
+            "tasks.jsonl",
+            "responses.jsonl",
+            "verdicts.jsonl",
+            "events.jsonl",
+            "analysis.json",
+            "run_meta.json",
+            "report.html",
+        ]
+        if sanity_report is not None:
+            artifacts_list.append("sanity_report.json")
+        if saved_ledger_path is not None:
+            artifacts_list.append("ledger.jsonl")
+
+        save_run_meta(
+            run_dir,
+            RunMeta(
+                run_id=effective_run_id,
+                run_kind="pipeline",
+                created_at=datetime.now(UTC).isoformat(),
+                seed=active_seed,
+                n_tasks=len(tasks),
+                models=list(model_specs),
+                families=_parse_csv_filter(family),
+                skills=_parse_csv_filter(skill),
+                difficulty_preset=difficulty,
+                knobs=active_knobs.model_dump(mode="json"),
+                agent_mode=resolved_mode,
+                economy_enabled=(active_economy is not None),
+                artifacts=artifacts_list,
+            ),
+        )
+        build_run_report(run_dir)
+
         return PipelineResult(
             run_id=effective_run_id,
             run_dir=run_dir,
@@ -1073,4 +1160,5 @@ class MainAgent:
             supervisor_verdicts=supervisor_verdicts,
             ledger_path=saved_ledger_path,
             economy_accounts=final_accounts,
+            sanity_report=sanity_report,
         )
