@@ -28,3 +28,11 @@ AGENTS.md
 CLAUDE.md
 bug_report.md
 tests/
+video.md
+*.sqlite
+*.sqlite3
+*.db
+*.log
+*.tmp
+.DS_Store
+Thumbs.db
