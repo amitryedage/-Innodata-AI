@@ -1,14 +1,32 @@
+from dataclasses import dataclass
 from pathlib import Path
+from typing import Protocol
 
 import numpy as np
 
-from vtf.generators.bar_chart import BAR_CHART_SKILLS, generate_bar_chart_task
+from vtf.generators.bar_chart import (
+    BAR_CHART_SKILLS,
+    generate_bar_chart_task,
+    generate_bar_chart_visual,
+)
 from vtf.generators.difficulty import DifficultyKnobs, DifficultyPreset, knobs_for_preset
-from vtf.generators.grouped_bar import GROUPED_BAR_SKILLS, generate_grouped_bar_task
-from vtf.generators.line_chart import LINE_CHART_SKILLS, generate_line_chart_task
-from vtf.generators.pie_chart import PIE_CHART_SKILLS, generate_pie_chart_task
-from vtf.generators.table import TABLE_SKILLS, generate_table_task
-from vtf.schemas import Task
+from vtf.generators.grouped_bar import (
+    GROUPED_BAR_SKILLS,
+    generate_grouped_bar_task,
+    generate_grouped_bar_visual,
+)
+from vtf.generators.line_chart import (
+    LINE_CHART_SKILLS,
+    generate_line_chart_task,
+    generate_line_chart_visual,
+)
+from vtf.generators.pie_chart import (
+    PIE_CHART_SKILLS,
+    generate_pie_chart_task,
+    generate_pie_chart_visual,
+)
+from vtf.generators.table import TABLE_SKILLS, generate_table_task, generate_table_visual
+from vtf.schemas import GeneratedVisual, Task
 
 FAMILY_SKILLS: dict[str, tuple[str, ...]] = {
     "bar_chart": BAR_CHART_SKILLS,
@@ -21,6 +39,61 @@ FAMILY_SKILLS: dict[str, tuple[str, ...]] = {
 ALL_FAMILIES: tuple[str, ...] = tuple(FAMILY_SKILLS.keys())
 
 BINARY_SKILLS: frozenset[str] = frozenset({"compare", "find_trend", "sum_diff"})
+
+
+class _TaskBuilder(Protocol):
+    def __call__(
+        self,
+        *,
+        task_id: str,
+        seed: int,
+        image_path: Path,
+        image_rel_path: str | None = None,
+        skill: str = ...,
+        knobs: DifficultyKnobs | None = None,
+        target_slot: int | None = None,
+    ) -> Task: ...
+
+
+class _VisualBuilder(Protocol):
+    def __call__(
+        self,
+        *,
+        task_id: str,
+        seed: int,
+        image_path: Path,
+        image_rel_path: str | None = None,
+        skill: str = ...,
+        knobs: DifficultyKnobs | None = None,
+        target_slot: int | None = None,
+    ) -> GeneratedVisual: ...
+
+
+_TASK_BUILDERS: dict[str, _TaskBuilder] = {
+    "bar_chart": generate_bar_chart_task,
+    "line_chart": generate_line_chart_task,
+    "pie_chart": generate_pie_chart_task,
+    "grouped_bar": generate_grouped_bar_task,
+    "table": generate_table_task,
+}
+
+_VISUAL_BUILDERS: dict[str, _VisualBuilder] = {
+    "bar_chart": generate_bar_chart_visual,
+    "line_chart": generate_line_chart_visual,
+    "pie_chart": generate_pie_chart_visual,
+    "grouped_bar": generate_grouped_bar_visual,
+    "table": generate_table_visual,
+}
+
+
+@dataclass(frozen=True)
+class TaskAssignment:
+    task_id: str
+    family: str
+    skill: str
+    seed: int
+    image_rel_path: str
+    target_slot: int
 
 
 def _slot_cardinality(family: str, skill: str, n_items: int) -> int:
@@ -48,57 +121,43 @@ def generate_single_task(
     knobs: DifficultyKnobs | None = None,
     target_slot: int | None = None,
 ) -> Task:
-    if family == "bar_chart":
-        return generate_bar_chart_task(
-            task_id=task_id,
-            seed=seed,
-            image_path=image_path,
-            image_rel_path=image_rel_path,
-            skill=skill,
-            knobs=knobs,
-            target_slot=target_slot,
-        )
-    if family == "line_chart":
-        return generate_line_chart_task(
-            task_id=task_id,
-            seed=seed,
-            image_path=image_path,
-            image_rel_path=image_rel_path,
-            skill=skill,
-            knobs=knobs,
-            target_slot=target_slot,
-        )
-    if family == "pie_chart":
-        return generate_pie_chart_task(
-            task_id=task_id,
-            seed=seed,
-            image_path=image_path,
-            image_rel_path=image_rel_path,
-            skill=skill,
-            knobs=knobs,
-            target_slot=target_slot,
-        )
-    if family == "grouped_bar":
-        return generate_grouped_bar_task(
-            task_id=task_id,
-            seed=seed,
-            image_path=image_path,
-            image_rel_path=image_rel_path,
-            skill=skill,
-            knobs=knobs,
-            target_slot=target_slot,
-        )
-    if family == "table":
-        return generate_table_task(
-            task_id=task_id,
-            seed=seed,
-            image_path=image_path,
-            image_rel_path=image_rel_path,
-            skill=skill,
-            knobs=knobs,
-            target_slot=target_slot,
-        )
-    raise ValueError(f"Unknown task family: {family!r}")
+    builder = _TASK_BUILDERS.get(family)
+    if builder is None:
+        raise ValueError(f"Unknown task family: {family!r}")
+    return builder(
+        task_id=task_id,
+        seed=seed,
+        image_path=image_path,
+        image_rel_path=image_rel_path,
+        skill=skill,
+        knobs=knobs,
+        target_slot=target_slot,
+    )
+
+
+def generate_single_visual(
+    *,
+    task_id: str,
+    family: str,
+    skill: str,
+    seed: int,
+    image_path: Path,
+    image_rel_path: str | None = None,
+    knobs: DifficultyKnobs | None = None,
+    target_slot: int | None = None,
+) -> GeneratedVisual:
+    builder = _VISUAL_BUILDERS.get(family)
+    if builder is None:
+        raise ValueError(f"Unknown task family: {family!r}")
+    return builder(
+        task_id=task_id,
+        seed=seed,
+        image_path=image_path,
+        image_rel_path=image_rel_path,
+        skill=skill,
+        knobs=knobs,
+        target_slot=target_slot,
+    )
 
 
 def resolve_family_skill_pairs(
@@ -138,16 +197,15 @@ def resolve_family_skill_pairs(
     return pairs
 
 
-def generate_task_batch(
+def plan_task_assignments(
     *,
     n: int,
-    run_dir: Path,
     base_seed: int,
     families: list[str] | None = None,
     skills: list[str] | None = None,
     knobs: DifficultyKnobs | None = None,
     preset: DifficultyPreset | None = None,
-) -> list[Task]:
+) -> tuple[DifficultyKnobs, list[TaskAssignment]]:
     if n < 1:
         raise ValueError(f"n must be >= 1, got {n}")
     cfg = knobs or (knobs_for_preset(preset) if preset is not None else DifficultyKnobs())
@@ -169,20 +227,52 @@ def generate_task_batch(
         for task_idx, slot in zip(indices, shuffled, strict=True):
             target_slots[task_idx] = int(slot)
 
-    tasks: list[Task] = []
+    planned: list[TaskAssignment] = []
     for idx, (fam, sk) in enumerate(assignments):
         prefix = "bar" if fam == "bar_chart" else fam
         task_id = f"{prefix}_{idx + 1:04d}"
         rel_path = f"images/{task_id}.png"
-        task = generate_single_task(
-            task_id=task_id,
-            family=fam,
-            skill=sk,
-            seed=base_seed + idx,
-            image_path=run_dir / rel_path,
-            image_rel_path=rel_path,
-            knobs=cfg,
-            target_slot=target_slots[idx],
+        planned.append(
+            TaskAssignment(
+                task_id=task_id,
+                family=fam,
+                skill=sk,
+                seed=base_seed + idx,
+                image_rel_path=rel_path,
+                target_slot=target_slots[idx],
+            )
         )
-        tasks.append(task)
-    return tasks
+    return cfg, planned
+
+
+def generate_task_batch(
+    *,
+    n: int,
+    run_dir: Path,
+    base_seed: int,
+    families: list[str] | None = None,
+    skills: list[str] | None = None,
+    knobs: DifficultyKnobs | None = None,
+    preset: DifficultyPreset | None = None,
+) -> list[Task]:
+    cfg, planned = plan_task_assignments(
+        n=n,
+        base_seed=base_seed,
+        families=families,
+        skills=skills,
+        knobs=knobs,
+        preset=preset,
+    )
+    return [
+        generate_single_task(
+            task_id=item.task_id,
+            family=item.family,
+            skill=item.skill,
+            seed=item.seed,
+            image_path=run_dir / item.image_rel_path,
+            image_rel_path=item.image_rel_path,
+            knobs=cfg,
+            target_slot=item.target_slot,
+        )
+        for item in planned
+    ]

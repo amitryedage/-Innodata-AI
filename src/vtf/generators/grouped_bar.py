@@ -21,7 +21,7 @@ from vtf.generators.common import (
 )
 from vtf.generators.difficulty import DifficultyKnobs
 from vtf.questions.bank import build_question, check_answer_leakage
-from vtf.schemas import Task
+from vtf.schemas import GeneratedVisual, Task
 
 GENERATOR_VERSION = "1.0"
 GROUPED_BAR_SKILLS: tuple[str, ...] = (
@@ -86,7 +86,7 @@ def _sample_grouped_data(
     )
 
 
-def generate_grouped_bar_task(
+def generate_grouped_bar_visual(
     task_id: str,
     seed: int,
     image_path: Path,
@@ -95,7 +95,7 @@ def generate_grouped_bar_task(
     skill: str = "read_legend",
     knobs: DifficultyKnobs | None = None,
     target_slot: int | None = None,
-) -> Task:
+) -> GeneratedVisual:
     if skill not in GROUPED_BAR_SKILLS:
         raise ValueError(f"Unsupported skill {skill!r} for grouped_bar")
 
@@ -203,11 +203,7 @@ def generate_grouped_bar_task(
     finally:
         close_figure(fig)
 
-    q_spec = build_question("grouped_bar", skill, data, rng)
-    correct_answer = solve_task_data("grouped_bar", skill, data)
-    check_answer_leakage(q_spec.question, q_spec.answer_type, correct_answer, q_spec.choices)
-
-    return Task(
+    return GeneratedVisual(
         generator_version=GENERATOR_VERSION,
         task_id=task_id,
         family="grouped_bar",
@@ -218,6 +214,44 @@ def generate_grouped_bar_task(
         image_sha256=image_sha256,
         image_size=image_size,
         data=data,
+    )
+
+
+def generate_grouped_bar_task(
+    task_id: str,
+    seed: int,
+    image_path: Path,
+    *,
+    image_rel_path: str | None = None,
+    skill: str = "read_legend",
+    knobs: DifficultyKnobs | None = None,
+    target_slot: int | None = None,
+) -> Task:
+    visual = generate_grouped_bar_visual(
+        task_id=task_id,
+        seed=seed,
+        image_path=image_path,
+        image_rel_path=image_rel_path,
+        skill=skill,
+        knobs=knobs,
+        target_slot=target_slot,
+    )
+    rng = np.random.default_rng(seed ^ 0x41526374)
+    q_spec = build_question("grouped_bar", skill, visual.data, rng)
+    correct_answer = solve_task_data("grouped_bar", skill, visual.data)
+    check_answer_leakage(q_spec.question, q_spec.answer_type, correct_answer, q_spec.choices)
+
+    return Task(
+        generator_version=visual.generator_version,
+        task_id=visual.task_id,
+        family=visual.family,
+        skill=visual.skill,
+        difficulty=visual.difficulty,
+        seed=visual.seed,
+        image_path=visual.image_path,
+        image_sha256=visual.image_sha256,
+        image_size=visual.image_size,
+        data=visual.data,
         question=q_spec.question,
         answer_type=q_spec.answer_type,
         choices=q_spec.choices,

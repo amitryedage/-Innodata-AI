@@ -9,6 +9,22 @@ ToleranceMode = Literal["absolute", "relative"]
 VerdictOutcome = Literal["correct", "incorrect", "unparseable", "refused", "error"]
 
 
+class GeneratedVisual(BaseModel):
+    model_config = ConfigDict(allow_inf_nan=False)
+
+    generator_version: str = "1.0"
+    task_id: str
+    family: str
+    skill: str
+    difficulty: dict[str, Any]
+    seed: int
+    image_path: str
+    image_sha256: str
+    image_size: tuple[int, int]
+    data: dict[str, Any]
+    legacy_bar_argmax: bool = False
+
+
 class Task(BaseModel):
     model_config = ConfigDict(allow_inf_nan=False)
 

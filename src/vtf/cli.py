@@ -6,9 +6,10 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
+from vtf.agents import AgentMode, MainAgent, PipelineResult
 from vtf.config import RunConfig
 from vtf.generators.difficulty import DifficultyPreset
-from vtf.runner import run_benchmark
+from vtf.runner import RunResult, run_benchmark
 from vtf.secrets.keychain import VAULT_PASSPHRASE_KEY, set_keychain_secret
 from vtf.secrets.redact import install_redaction_filter
 from vtf.secrets.resolver import PROVIDER_ENV_VARS, SecretResolver, audit_secrets
@@ -118,6 +119,121 @@ def _parse_allow_hosts(
     return {vendor: frozenset(hosts) for vendor, hosts in per_vendor.items()}
 
 
+def _parse_models_csv(models: str | None) -> list[str] | None:
+    if models is None:
+        return None
+    return [m.strip() for m in models.split(",") if m.strip()]
+
+
+def _print_run_result(result: RunResult) -> None:
+    table = Table(title=f"Run {result.run_id}")
+    table.add_column("Model", no_wrap=True)
+    table.add_column("N", justify="right", no_wrap=True)
+    table.add_column("OK", justify="right", no_wrap=True)
+    table.add_column("Wrong", justify="right", no_wrap=True)
+    table.add_column("Ref", justify="right", no_wrap=True)
+    table.add_column("Unp", justify="right", no_wrap=True)
+    table.add_column("Err", justify="right", no_wrap=True)
+    table.add_column("Acc", justify="right", no_wrap=True)
+    table.add_column("Tokens", justify="right", no_wrap=True)
+    table.add_column("Cache", justify="right", no_wrap=True)
+    table.add_column("Cost", justify="right", no_wrap=True)
+    for s in result.summaries:
+        table.add_row(
+            s.spec,
+            str(s.total),
+            str(s.correct),
+            str(s.incorrect),
+            str(s.refused),
+            str(s.unparseable),
+            str(s.errors),
+            f"{s.accuracy * 100:.1f}%",
+            f"{s.input_tokens}/{s.output_tokens}",
+            str(s.cache_hits),
+            f"${s.total_cost_usd:.4f}",
+        )
+    console.print(table)
+    console.print(f"Artifacts saved to {result.run_dir}")
+
+
+def _print_pipeline_result(result: PipelineResult) -> None:
+    table = Table(title=f"Pipeline {result.run_id} ({result.agent_mode})")
+    table.add_column("Model", no_wrap=True)
+    table.add_column("N", justify="right", no_wrap=True)
+    table.add_column("OK", justify="right", no_wrap=True)
+    table.add_column("Wrong", justify="right", no_wrap=True)
+    table.add_column("Ref", justify="right", no_wrap=True)
+    table.add_column("Unp", justify="right", no_wrap=True)
+    table.add_column("Err", justify="right", no_wrap=True)
+    table.add_column("Acc", justify="right", no_wrap=True)
+    table.add_column("Latency(ms)", justify="right", no_wrap=True)
+    table.add_column("Cost", justify="right", no_wrap=True)
+    for s in result.verified_batch.summaries:
+        table.add_row(
+            s.model_spec,
+            str(s.total),
+            str(s.correct),
+            str(s.incorrect),
+            str(s.refused),
+            str(s.unparseable),
+            str(s.error),
+            f"{s.accuracy * 100:.1f}%",
+            f"{s.avg_latency_ms:.1f}",
+            f"${s.total_cost_usd:.4f}",
+        )
+    console.print(table)
+    console.print(f"Analysis ({result.analysis.reporter_mode}): {result.analysis.narrative}")
+    console.print(f"Artifacts saved to {result.run_dir}")
+
+
+def _execute_pipeline_cli(
+    *,
+    family: str,
+    skill: str,
+    difficulty: DifficultyPreset | None,
+    n: int,
+    models: str | None,
+    seed: int | None,
+    n_bars: int | None,
+    min_gap_pct: float | None,
+    runs_dir: Path | None,
+    run_id: str | None,
+    allow_host: list[str] | None,
+    no_cache: bool,
+    concurrency: int | None,
+    max_cost: float | None,
+    agent_mode: AgentMode,
+    agent_llm: str | None,
+) -> PipelineResult:
+    config = RunConfig()
+    parsed_models = _parse_models_csv(models)
+    active_specs = parsed_models if parsed_models is not None else config.model_specs()
+    effective_agent_llm = (config.agent_llm if agent_llm is None else agent_llm).strip()
+    specs_for_hosts = list(active_specs)
+    if effective_agent_llm:
+        specs_for_hosts.append(effective_agent_llm)
+    allowed = _parse_allow_hosts(allow_host, specs_for_hosts)
+    return MainAgent().run(
+        family=family,
+        skill=skill,
+        difficulty=difficulty,
+        n=n,
+        models=parsed_models,
+        seed=seed,
+        n_bars=n_bars,
+        min_gap_pct=min_gap_pct,
+        runs_dir=runs_dir,
+        run_id=run_id,
+        config=config,
+        allowed_hosts=allowed,
+        use_cache=not no_cache,
+        concurrency=concurrency,
+        max_cost_usd=max_cost,
+        agent_mode=agent_mode,
+        agent_llm=agent_llm,
+    )
+
+
 @app.command()
 def run(
     family: Annotated[str, typer.Option("--family", help="Task family or 'all'")] = "all",
@@ -161,13 +277,47 @@ def run(
         float | None,
         typer.Option("--max-cost", help="Abort uncached calls once spend reaches USD limit"),
     ] = None,
+    agents: Annotated[
+        bool,
+        typer.Option("--agents", help="Execute through the multi-agent pipeline"),
+    ] = False,
+    agent_mode: Annotated[
+        AgentMode,
+        typer.Option("--agent-mode", help="Agent mode: auto, template, or llm"),
+    ] = "auto",
+    agent_llm: Annotated[
+        str | None,
+        typer.Option("--agent-llm", help="Override VTF_AGENT_LLM provider:model_id"),
+    ] = None,
 ) -> None:
+    if agents:
+        try:
+            pipeline_res = _execute_pipeline_cli(
+                family=family,
+                skill=skill,
+                difficulty=difficulty,
+                n=n,
+                models=models,
+                seed=seed,
+                n_bars=n_bars,
+                min_gap_pct=min_gap_pct,
+                runs_dir=runs_dir,
+                run_id=run_id,
+                allow_host=allow_host,
+                no_cache=no_cache,
+                concurrency=concurrency,
+                max_cost=max_cost,
+                agent_mode=agent_mode,
+                agent_llm=agent_llm,
+            )
+        except (ValueError, NotImplementedError, VaultError, PermissionError, OSError) as exc:
+            console.print(f"[red]{exc}[/red]")
+            raise typer.Exit(code=1) from exc
+        _print_pipeline_result(pipeline_res)
+        return
+
     config = RunConfig()
-    parsed_models = (
-        [m.strip() for m in models.split(",") if m.strip()]
-        if models is not None
-        else None
-    )
+    parsed_models = _parse_models_csv(models)
     active_specs = parsed_models if parsed_models is not None else config.model_specs()
     try:
         allowed = _parse_allow_hosts(allow_host, active_specs)
@@ -192,34 +342,84 @@ def run(
         console.print(f"[red]{exc}[/red]")
         raise typer.Exit(code=1) from exc
 
-    table = Table(title=f"Run {result.run_id}")
-    table.add_column("Model", no_wrap=True)
-    table.add_column("N", justify="right", no_wrap=True)
-    table.add_column("OK", justify="right", no_wrap=True)
-    table.add_column("Wrong", justify="right", no_wrap=True)
-    table.add_column("Ref", justify="right", no_wrap=True)
-    table.add_column("Unp", justify="right", no_wrap=True)
-    table.add_column("Err", justify="right", no_wrap=True)
-    table.add_column("Acc", justify="right", no_wrap=True)
-    table.add_column("Tokens", justify="right", no_wrap=True)
-    table.add_column("Cache", justify="right", no_wrap=True)
-    table.add_column("Cost", justify="right", no_wrap=True)
-    for s in result.summaries:
-        table.add_row(
-            s.spec,
-            str(s.total),
-            str(s.correct),
-            str(s.incorrect),
-            str(s.refused),
-            str(s.unparseable),
-            str(s.errors),
-            f"{s.accuracy * 100:.1f}%",
-            f"{s.input_tokens}/{s.output_tokens}",
-            str(s.cache_hits),
-            f"${s.total_cost_usd:.4f}",
+    _print_run_result(result)
+
+
+@app.command()
+def pipeline(
+    family: Annotated[str, typer.Option("--family", help="Task family or 'all'")] = "all",
+    skill: Annotated[str, typer.Option("--skill", help="Skill filter or 'all'")] = "all",
+    difficulty: Annotated[
+        DifficultyPreset | None,
+        typer.Option("--difficulty", help="Difficulty preset: easy, medium, or hard"),
+    ] = None,
+    n: Annotated[int, typer.Option("--n", help="Number of tasks to generate")] = 20,
+    models: Annotated[
+        str | None,
+        typer.Option("--models", help="Comma-separated provider:model_id specs"),
+    ] = None,
+    seed: Annotated[int | None, typer.Option("--seed", help="Base RNG seed")] = None,
+    n_bars: Annotated[
+        int | None,
+        typer.Option("--n-bars", help="Override number of items per chart"),
+    ] = None,
+    min_gap_pct: Annotated[
+        float | None,
+        typer.Option("--min-gap-pct", help="Override minimum percentage gap between values"),
+    ] = None,
+    runs_dir: Annotated[
+        Path | None,
+        typer.Option("--runs-dir", help="Output directory for run artifacts"),
+    ] = None,
+    run_id: Annotated[str | None, typer.Option("--run-id", help="Explicit run ID")] = None,
+    allow_host: Annotated[
+        list[str] | None,
+        typer.Option("--allow-host", help="Explicitly allowlisted custom endpoint host"),
+    ] = None,
+    no_cache: Annotated[
+        bool,
+        typer.Option("--no-cache", help="Bypass response cache reads and writes"),
+    ] = False,
+    concurrency: Annotated[
+        int | None,
+        typer.Option("--concurrency", help="Max concurrent model requests"),
+    ] = None,
+    max_cost: Annotated[
+        float | None,
+        typer.Option("--max-cost", help="Abort uncached calls once spend reaches USD limit"),
+    ] = None,
+    agent_mode: Annotated[
+        AgentMode,
+        typer.Option("--agent-mode", help="Agent mode: auto, template, or llm"),
+    ] = "auto",
+    agent_llm: Annotated[
+        str | None,
+        typer.Option("--agent-llm", help="Override VTF_AGENT_LLM provider:model_id"),
+    ] = None,
+) -> None:
+    try:
+        pipeline_res = _execute_pipeline_cli(
+            family=family,
+            skill=skill,
+            difficulty=difficulty,
+            n=n,
+            models=models,
+            seed=seed,
+            n_bars=n_bars,
+            min_gap_pct=min_gap_pct,
+            runs_dir=runs_dir,
+            run_id=run_id,
+            allow_host=allow_host,
+            no_cache=no_cache,
+            concurrency=concurrency,
+            max_cost=max_cost,
+            agent_mode=agent_mode,
+            agent_llm=agent_llm,
         )
-    console.print(table)
-    console.print(f"Artifacts saved to {result.run_dir}")
+    except (ValueError, NotImplementedError, VaultError, PermissionError, OSError) as exc:
+        console.print(f"[red]{exc}[/red]")
+        raise typer.Exit(code=1) from exc
+    _print_pipeline_result(pipeline_res)
 
 
 @secrets_app.command("init")

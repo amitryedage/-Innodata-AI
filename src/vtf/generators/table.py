@@ -17,7 +17,7 @@ from vtf.generators.common import (
 )
 from vtf.generators.difficulty import DifficultyKnobs
 from vtf.questions.bank import build_question, check_answer_leakage
-from vtf.schemas import Task
+from vtf.schemas import GeneratedVisual, Task
 
 GENERATOR_VERSION = "1.0"
 TABLE_SKILLS: tuple[str, ...] = (
@@ -71,7 +71,7 @@ def _sample_table_matrix(
     )
 
 
-def generate_table_task(
+def generate_table_visual(
     task_id: str,
     seed: int,
     image_path: Path,
@@ -80,7 +80,7 @@ def generate_table_task(
     skill: str = "read_value",
     knobs: DifficultyKnobs | None = None,
     target_slot: int | None = None,
-) -> Task:
+) -> GeneratedVisual:
     if skill not in TABLE_SKILLS:
         raise ValueError(f"Unsupported skill {skill!r} for table")
 
@@ -153,11 +153,7 @@ def generate_table_task(
     finally:
         close_figure(fig)
 
-    q_spec = build_question("table", skill, data, rng)
-    correct_answer = solve_task_data("table", skill, data)
-    check_answer_leakage(q_spec.question, q_spec.answer_type, correct_answer, q_spec.choices)
-
-    return Task(
+    return GeneratedVisual(
         generator_version=GENERATOR_VERSION,
         task_id=task_id,
         family="table",
@@ -168,6 +164,44 @@ def generate_table_task(
         image_sha256=image_sha256,
         image_size=image_size,
         data=data,
+    )
+
+
+def generate_table_task(
+    task_id: str,
+    seed: int,
+    image_path: Path,
+    *,
+    image_rel_path: str | None = None,
+    skill: str = "read_value",
+    knobs: DifficultyKnobs | None = None,
+    target_slot: int | None = None,
+) -> Task:
+    visual = generate_table_visual(
+        task_id=task_id,
+        seed=seed,
+        image_path=image_path,
+        image_rel_path=image_rel_path,
+        skill=skill,
+        knobs=knobs,
+        target_slot=target_slot,
+    )
+    rng = np.random.default_rng(seed ^ 0x41526374)
+    q_spec = build_question("table", skill, visual.data, rng)
+    correct_answer = solve_task_data("table", skill, visual.data)
+    check_answer_leakage(q_spec.question, q_spec.answer_type, correct_answer, q_spec.choices)
+
+    return Task(
+        generator_version=visual.generator_version,
+        task_id=visual.task_id,
+        family=visual.family,
+        skill=visual.skill,
+        difficulty=visual.difficulty,
+        seed=visual.seed,
+        image_path=visual.image_path,
+        image_sha256=visual.image_sha256,
+        image_size=visual.image_size,
+        data=visual.data,
         question=q_spec.question,
         answer_type=q_spec.answer_type,
         choices=q_spec.choices,

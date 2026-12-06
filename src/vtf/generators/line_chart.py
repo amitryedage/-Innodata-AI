@@ -19,7 +19,7 @@ from vtf.generators.common import (
 )
 from vtf.generators.difficulty import DifficultyKnobs
 from vtf.questions.bank import build_question, check_answer_leakage
-from vtf.schemas import Task
+from vtf.schemas import GeneratedVisual, Task
 
 GENERATOR_VERSION = "1.0"
 LINE_CHART_SKILLS: tuple[str, ...] = (
@@ -74,7 +74,7 @@ def _sample_line_values(
     )
 
 
-def generate_line_chart_task(
+def generate_line_chart_visual(
     task_id: str,
     seed: int,
     image_path: Path,
@@ -83,7 +83,7 @@ def generate_line_chart_task(
     skill: str = "find_trend",
     knobs: DifficultyKnobs | None = None,
     target_slot: int | None = None,
-) -> Task:
+) -> GeneratedVisual:
     if skill not in LINE_CHART_SKILLS:
         raise ValueError(f"Unsupported skill {skill!r} for line_chart")
 
@@ -172,11 +172,7 @@ def generate_line_chart_task(
     finally:
         close_figure(fig)
 
-    q_spec = build_question("line_chart", skill, data, rng)
-    correct_answer = solve_task_data("line_chart", skill, data)
-    check_answer_leakage(q_spec.question, q_spec.answer_type, correct_answer, q_spec.choices)
-
-    return Task(
+    return GeneratedVisual(
         generator_version=GENERATOR_VERSION,
         task_id=task_id,
         family="line_chart",
@@ -187,6 +183,44 @@ def generate_line_chart_task(
         image_sha256=image_sha256,
         image_size=image_size,
         data=data,
+    )
+
+
+def generate_line_chart_task(
+    task_id: str,
+    seed: int,
+    image_path: Path,
+    *,
+    image_rel_path: str | None = None,
+    skill: str = "find_trend",
+    knobs: DifficultyKnobs | None = None,
+    target_slot: int | None = None,
+) -> Task:
+    visual = generate_line_chart_visual(
+        task_id=task_id,
+        seed=seed,
+        image_path=image_path,
+        image_rel_path=image_rel_path,
+        skill=skill,
+        knobs=knobs,
+        target_slot=target_slot,
+    )
+    rng = np.random.default_rng(seed ^ 0x41526374)
+    q_spec = build_question("line_chart", skill, visual.data, rng)
+    correct_answer = solve_task_data("line_chart", skill, visual.data)
+    check_answer_leakage(q_spec.question, q_spec.answer_type, correct_answer, q_spec.choices)
+
+    return Task(
+        generator_version=visual.generator_version,
+        task_id=visual.task_id,
+        family=visual.family,
+        skill=visual.skill,
+        difficulty=visual.difficulty,
+        seed=visual.seed,
+        image_path=visual.image_path,
+        image_sha256=visual.image_sha256,
+        image_size=visual.image_size,
+        data=visual.data,
         question=q_spec.question,
         answer_type=q_spec.answer_type,
         choices=q_spec.choices,
