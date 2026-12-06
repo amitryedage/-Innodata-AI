@@ -54,7 +54,14 @@ def _contains_token(candidate: str, token: str, *, numeric: bool = False) -> boo
         return True
     if numeric:
         return re.search(rf"(?<![\d.]){re.escape(token)}(?![\d.])", candidate) is not None
-    return token.lower() in candidate.lower()
+    return (
+        re.search(
+            rf"(?<![A-Za-z0-9]){re.escape(token)}(?![A-Za-z0-9])",
+            candidate,
+            re.IGNORECASE,
+        )
+        is not None
+    )
 
 
 def _contains_any_word(candidate: str, words: tuple[str, ...]) -> bool:
@@ -68,6 +75,10 @@ def _validate_rewritten_question(visual: GeneratedVisual, candidate: str) -> str
         return "empty_or_too_short"
     if len(cleaned) > 500:
         return "too_long"
+    if "\n" in cleaned or "\r" in cleaned:
+        return "multi_line_output"
+    if re.search(r"\banswer\s*:", cleaned, re.IGNORECASE):
+        return "answer_prefix"
     if "***REDACTED***" in cleaned:
         return "redacted_content"
     if is_refusal_response(
@@ -82,7 +93,7 @@ def _validate_rewritten_question(visual: GeneratedVisual, candidate: str) -> str
     required_text_tokens: list[str] = []
     required_numeric_tokens: list[str] = []
 
-    if family == "table" and skill in {"argmax", "argmin", "compare", "count", "sum_diff"}:
+    if family == "table" and skill in {"compare", "count", "sum_diff"}:
         required_text_tokens.append(str(data["target_col"]))
     if family == "grouped_bar" and skill in {"compare", "count", "sum_diff"}:
         required_text_tokens.append(str(data["target_series"]))
@@ -96,35 +107,47 @@ def _validate_rewritten_question(visual: GeneratedVisual, candidate: str) -> str
         required_text_tokens.extend([str(data["compare_a"]), str(data["compare_b"])])
         if not _contains_any_word(cleaned, ("larger", "higher", "greater", "bigger", "more")):
             return "missing_compare_direction"
+        if _contains_any_word(cleaned, ("smaller", "lower", "less", "least", "lowest", "not")):
+            return "contradictory_compare_direction"
     elif skill == "count":
         required_numeric_tokens.append(str(int(round(float(data["threshold"])))))
         if not _contains_any_word(
             cleaned, ("greater", "exceed", "exceeds", "above", "more", "over")
         ):
             return "missing_count_comparator"
+        if _contains_any_word(
+            cleaned, ("below", "under", "less", "fewer", "smaller", "lower", "not")
+        ):
+            return "contradictory_count_comparator"
     elif skill == "sum_diff":
         required_text_tokens.extend([str(data["item_a"]), str(data["item_b"])])
         op = str(data["op"])
-        if op == "sum" and not _contains_any_word(
-            cleaned, ("sum", "add", "plus", "total", "combined")
-        ):
-            return "missing_sum_operator"
-        if op != "sum" and not _contains_any_word(
-            cleaned, ("difference", "differ", "subtract", "minus")
-        ):
-            return "missing_diff_operator"
+        if op == "sum":
+            if not _contains_any_word(cleaned, ("sum", "add", "plus", "total", "combined")):
+                return "missing_sum_operator"
+            if _contains_any_word(cleaned, ("difference", "differ", "subtract", "minus")):
+                return "contradictory_sum_operator"
+        else:
+            if not _contains_any_word(cleaned, ("difference", "differ", "subtract", "minus")):
+                return "missing_diff_operator"
+            if _contains_any_word(cleaned, ("sum", "add", "plus", "total", "combined")):
+                return "contradictory_diff_operator"
     elif skill == "find_trend":
         labels = [str(label) for label in data["labels"]]
         required_text_tokens.extend([labels[0], labels[-1]])
         if data.get("use_boolean"):
             if not _contains_any_word(cleaned, ("increasing", "increase", "upward")):
                 return "missing_trend_direction"
+            if _contains_any_word(cleaned, ("decreasing", "decrease", "downward", "not")):
+                return "contradictory_trend_direction"
         else:
             if not (
                 _contains_any_word(cleaned, ("increasing",))
                 and _contains_any_word(cleaned, ("decreasing",))
             ):
                 return "missing_trend_choices"
+            if _contains_any_word(cleaned, ("not",)):
+                return "contradictory_trend_choices"
     elif skill == "locate_position":
         required_numeric_tokens.append(str(int(round(float(data["target_value"])))))
         required_text_tokens.append(str(data["target_col"]))
@@ -133,22 +156,36 @@ def _validate_rewritten_question(visual: GeneratedVisual, candidate: str) -> str
             required_text_tokens.append(str(data["target_category"]))
             if not _contains_any_word(cleaned, ("larger", "higher", "leads", "greater")):
                 return "missing_legend_direction"
+            if _contains_any_word(
+                cleaned, ("smaller", "lower", "less", "least", "lowest", "not")
+            ):
+                return "contradictory_legend_direction"
         else:
             mode = str(data.get("legend_mode", "largest"))
-            allowed = (
-                ("largest", "highest", "greatest")
-                if mode == "largest"
-                else ("smallest", "lowest", "least")
-            )
+            if mode == "largest":
+                allowed = ("largest", "highest", "greatest")
+                forbidden = ("smallest", "lowest", "least", "not")
+            else:
+                allowed = ("smallest", "lowest", "least")
+                forbidden = ("largest", "highest", "greatest", "not")
             if not _contains_any_word(cleaned, allowed):
                 return "missing_legend_mode"
+            if _contains_any_word(cleaned, forbidden):
+                return "contradictory_legend_mode"
     elif skill == "argmax":
         if not _contains_any_word(
             cleaned, ("largest", "highest", "tallest", "maximum", "greatest", "most")
         ):
             return "missing_argmax_intent"
-    elif skill == "rank" and not _contains_any_word(cleaned, ("second", "2nd")):
-        return "missing_rank_intent"
+        if _contains_any_word(
+            cleaned, ("smallest", "lowest", "least", "minimum", "second", "2nd", "not")
+        ):
+            return "contradictory_argmax_intent"
+    elif skill == "rank":
+        if not _contains_any_word(cleaned, ("second", "2nd")):
+            return "missing_rank_intent"
+        if _contains_any_word(cleaned, ("smallest", "lowest", "least", "minimum", "not")):
+            return "contradictory_rank_intent"
 
     for token in required_text_tokens:
         if not _contains_token(cleaned, token, numeric=False):
@@ -158,6 +195,33 @@ def _validate_rewritten_question(visual: GeneratedVisual, candidate: str) -> str
             return f"missing_numeric:{token}"
 
     return None
+
+
+class AgentBudget:
+    def __init__(self, max_cost_usd: float | None = None) -> None:
+        self.max_cost_usd = max_cost_usd
+        self.agent_spent_usd = 0.0
+        self.model_spent_usd = 0.0
+
+    @property
+    def total_spent_usd(self) -> float:
+        return self.agent_spent_usd + self.model_spent_usd
+
+    def remaining_usd(self) -> float | None:
+        if self.max_cost_usd is None:
+            return None
+        return max(0.0, self.max_cost_usd - self.total_spent_usd)
+
+    def exhausted(self) -> bool:
+        return self.max_cost_usd is not None and self.total_spent_usd >= self.max_cost_usd
+
+    def record_agent(self, cost_usd: float | None) -> None:
+        if cost_usd is not None and cost_usd > 0.0:
+            self.agent_spent_usd += cost_usd
+
+    def record_model(self, cost_usd: float | None) -> None:
+        if cost_usd is not None and cost_usd > 0.0:
+            self.model_spent_usd += cost_usd
 
 
 class CodeTaskPlanner:
@@ -224,11 +288,13 @@ class TemplateAndLLMQuestionWriter:
         cache_path: Path | None = None,
         use_cache: bool = True,
         params: InferenceParams | None = None,
+        budget: AgentBudget | None = None,
     ) -> None:
         self._llm = llm
         self._use_cache = use_cache
         self._cache = ResponseCache(cache_path) if (use_cache and cache_path is not None) else None
         self._params = params or InferenceParams(temperature=0.0, max_tokens=256)
+        self._budget = budget
 
     def _baseline(self, visual: GeneratedVisual) -> tuple[QuestionSpec, str, str]:
         rng = np.random.default_rng(visual.seed ^ 0x41526374)
@@ -311,6 +377,11 @@ class TemplateAndLLMQuestionWriter:
                 candidate_resp = cached
 
         if candidate_resp is None:
+            if self._budget is not None and self._budget.exhausted():
+                return self.write_template_only(
+                    visual,
+                    fallback_reason="max_cost_reached",
+                )
             prompt = (
                 f"TASK FAMILY: {visual.family}\n"
                 f"SKILL: {visual.skill}\n"
@@ -323,6 +394,8 @@ class TemplateAndLLMQuestionWriter:
                 system=QUESTION_REWRITE_SYSTEM,
                 params=self._params,
             )
+            if self._budget is not None and not candidate_resp.cached:
+                self._budget.record_agent(candidate_resp.cost_usd)
 
         if candidate_resp.error is not None:
             return DraftQuestion(
@@ -528,9 +601,11 @@ class HybridAnalystReporter:
         *,
         llm: TextLLMClient | None = None,
         params: InferenceParams | None = None,
+        budget: AgentBudget | None = None,
     ) -> None:
         self._llm = llm
         self._params = params or InferenceParams(temperature=0.0, max_tokens=256)
+        self._budget = budget
 
     def analyze(
         self,
@@ -570,31 +645,35 @@ class HybridAnalystReporter:
             for sk, (ok, tot) in sorted(skill_counts.items())
             if tot > 0
         }
-        total_cost = round(sum(s.total_cost_usd for s in verified.summaries), 6)
+        model_cost = round(sum(s.total_cost_usd for s in verified.summaries), 6)
 
         model_parts = [
             f"{s.model_spec}={s.correct}/{s.total} ({s.accuracy:.1%})"
             for s in verified.summaries
         ]
-        baseline_narrative = (
-            f"Evaluated {len(verified.tasks)} tasks across {len(verified.summaries)} model(s): "
-            f"{', '.join(model_parts)}. Total cost ${total_cost:.4f}."
-        )
 
-        narrative = baseline_narrative
+        narrative = (
+            f"Evaluated {len(verified.tasks)} tasks across {len(verified.summaries)} model(s): "
+            f"{', '.join(model_parts)}. Total cost ${model_cost:.4f}."
+        )
         reporter_mode = "code"
-        if self._llm is not None:
+        if self._llm is not None and not (self._budget is not None and self._budget.exhausted()):
             prompt = (
                 f"Run {verified.run_id}, total_tasks={len(verified.tasks)}, "
                 f"models={model_parts}, families={family_breakdown}, "
-                f"skills={skill_breakdown}, failures={failure_modes}, cost=${total_cost:.4f}."
+                f"skills={skill_breakdown}, failures={failure_modes}, cost=${model_cost:.4f}."
             )
             resp = self._llm.ask_text(prompt, system=ANALYST_SYSTEM, params=self._params)
+            if self._budget is not None and not resp.cached:
+                self._budget.record_agent(resp.cost_usd)
             if resp.error is None and resp.text.strip() and not is_refusal_response(resp):
                 cleaned = redact_text(resp.text).strip()
                 if "***REDACTED***" not in cleaned:
                     narrative = cleaned
                     reporter_mode = "llm"
+
+        agent_cost = round(self._budget.agent_spent_usd, 6) if self._budget is not None else 0.0
+        total_cost = round(model_cost + agent_cost, 6)
 
         resolved_mode: Any = "llm" if agent_mode == "llm" else "template"
         resolved_reporter: Any = "llm" if reporter_mode == "llm" else "code"
@@ -604,6 +683,7 @@ class HybridAnalystReporter:
             agent_llm=agent_llm,
             total_tasks=len(verified.tasks),
             total_cost_usd=total_cost,
+            agent_cost_usd=agent_cost,
             summaries=verified.summaries,
             family_breakdown=family_breakdown,
             skill_breakdown=skill_breakdown,

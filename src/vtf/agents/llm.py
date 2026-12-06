@@ -121,11 +121,20 @@ class FakeTextLLM:
                 finish_reason="stop",
             )
         if self._responder is not None:
-            text = self._responder(prompt, system)
+            try:
+                text = redact_text(self._responder(prompt, system))
+            except Exception as exc:
+                return ModelResponse(
+                    provider="fake",
+                    model_id=self.model_id,
+                    text="",
+                    latency_ms=0.5,
+                    error=redact_text(f"{type(exc).__name__}: {exc}"),
+                )
         elif "ORIGINAL QUESTION:" in prompt:
             marker = "ORIGINAL QUESTION:"
             tail = prompt.split(marker, 1)[1].strip().splitlines()[0].strip()
-            text = f"Based on the chart, {tail[0].lower()}{tail[1:]}" if len(tail) > 1 else tail
+            text = f"Looking at the visual, {tail[0].lower()}{tail[1:]}" if len(tail) > 1 else tail
         else:
             text = "Summary generated from deterministic benchmark verification metrics."
         return ModelResponse(

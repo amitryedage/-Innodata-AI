@@ -1,7 +1,7 @@
 import json
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any
+from typing import Any, TypeVar
 
 from vtf.agents.events import EventLogger
 from vtf.agents.llm import (
@@ -33,6 +33,7 @@ from vtf.agents.protocols import (
     VerifierAgent,
 )
 from vtf.agents.workers import (
+    AgentBudget,
     CodeAnswerKeyBuilder,
     CodeImageGenerator,
     CodeModelRunner,
@@ -48,6 +49,44 @@ from vtf.runner import _allocate_run_dir, _parse_csv_filter
 from vtf.schemas import ModelResponse, Task, Verdict, write_jsonl
 from vtf.secrets.redact import redact_structure
 from vtf.secrets.resolver import SecretResolver
+
+
+TModelItem = TypeVar("TModelItem", ModelResponse, Verdict)
+
+
+def _align_model_items(
+    *,
+    by_model: dict[str, list[TModelItem]],
+    model_specs: list[str],
+    tasks: list[Task],
+    stage_name: str,
+    fill_missing_task_id: bool = False,
+) -> dict[str, list[TModelItem]]:
+    expected_ids = {t.task_id for t in tasks}
+    aligned: dict[str, list[TModelItem]] = {}
+    for spec in model_specs:
+        if spec not in by_model:
+            raise ValueError(f"{stage_name} omitted entries for {spec!r}")
+        raw_list = by_model[spec]
+        if len(raw_list) != len(tasks):
+            raise ValueError(
+                f"{stage_name} returned {len(raw_list)} items for {spec!r}, expected {len(tasks)}"
+            )
+        by_tid: dict[str, TModelItem] = {}
+        for idx, item in enumerate(raw_list):
+            tid = item.task_id
+            if tid is None and fill_missing_task_id:
+                tid = tasks[idx].task_id
+                item = item.model_copy(update={"task_id": tid})
+            if not tid:
+                raise ValueError(f"{stage_name} item missing task_id for {spec!r}")
+            if tid in by_tid:
+                raise ValueError(f"Duplicate task_id {tid!r} in {stage_name} for {spec!r}")
+            by_tid[tid] = item
+        if set(by_tid) != expected_ids:
+            raise ValueError(f"{stage_name} task_ids mismatch for {spec!r}")
+        aligned[spec] = [by_tid[t.task_id] for t in tasks]
+    return aligned
 
 
 @dataclass(frozen=True)
@@ -204,6 +243,7 @@ class MainAgent:
         )
 
         logger = EventLogger(run_dir / "events.jsonl", effective_run_id)
+        budget = AgentBudget(effective_max_cost)
 
         planner: TaskPlannerAgent = self._planner or CodeTaskPlanner()
         image_generator: ImageGeneratorAgent = self._image_generator or CodeImageGenerator()
@@ -216,6 +256,7 @@ class MainAgent:
                 llm=writer_llm,
                 cache_path=effective_cache_path,
                 use_cache=use_cache,
+                budget=budget,
             )
         )
         answer_key_builder: AnswerKeyBuilderAgent = (
@@ -229,7 +270,7 @@ class MainAgent:
         )
         verifier: VerifierAgent = self._verifier or CodeVerifier()
         analyst_reporter: AnalystReporterAgent = (
-            self._analyst_reporter or HybridAnalystReporter(llm=reporter_llm)
+            self._analyst_reporter or HybridAnalystReporter(llm=reporter_llm, budget=budget)
         )
 
         plan_request = PlanRequest(
@@ -255,15 +296,26 @@ class MainAgent:
             )
 
         plan = planner.plan(plan_request)
+        if not plan.items:
+            raise ValueError("TaskPlanner returned an empty TaskPlan")
+        item_by_id: dict[str, PlannedItem] = {}
+        for item in plan.items:
+            if item.task_id in item_by_id:
+                raise ValueError(f"Duplicate task_id in TaskPlan: {item.task_id!r}")
+            item_by_id[item.task_id] = item
+
         logger.log_handoff(
             from_agent=self.name,
             to_agent=planner.name,
             message_type="TaskPlan",
             input_obj=plan_request,
             output_obj=plan,
-            payload={"n_tasks": len(plan.items), "planner_mode": plan.planner_mode},
+            payload={
+                "n_tasks": len(plan.items),
+                "planner_mode": plan.planner_mode,
+                "knobs": plan.knobs.model_dump(mode="json"),
+            },
         )
-        item_by_id: dict[str, PlannedItem] = {item.task_id: item for item in plan.items}
         for item in plan.items:
             logger.log_handoff(
                 from_agent=self.name,
@@ -275,15 +327,24 @@ class MainAgent:
                 payload={"item": item.model_dump(mode="json")},
             )
 
-        visuals: list[GeneratedVisual] = image_generator.generate(plan, run_dir=run_dir)
+        raw_visuals: list[GeneratedVisual] = image_generator.generate(plan, run_dir=run_dir)
+        visual_by_id: dict[str, GeneratedVisual] = {}
+        for v in raw_visuals:
+            if v.task_id in visual_by_id:
+                raise ValueError(f"Duplicate task_id in GeneratedVisuals: {v.task_id!r}")
+            visual_by_id[v.task_id] = v
+        if set(visual_by_id) != set(item_by_id):
+            raise ValueError("ImageGenerator output task_ids do not match TaskPlan items")
+        visuals = [visual_by_id[item.task_id] for item in plan.items]
+
         for visual in visuals:
-            src_item = item_by_id.get(visual.task_id)
+            src_item = item_by_id[visual.task_id]
             logger.log_handoff(
                 from_agent=planner.name,
                 to_agent=image_generator.name,
                 message_type="GeneratedVisual",
                 task_id=visual.task_id,
-                input_obj=src_item if src_item is not None else plan,
+                input_obj=src_item,
                 output_obj=visual,
                 payload={
                     "image_path": visual.image_path,
@@ -291,6 +352,7 @@ class MainAgent:
                     "family": visual.family,
                     "skill": visual.skill,
                     "seed": visual.seed,
+                    "difficulty": visual.difficulty,
                 },
             )
 
@@ -378,8 +440,17 @@ class MainAgent:
             config=cfg,
             use_cache=use_cache,
             concurrency=effective_concurrency,
-            max_cost_usd=effective_max_cost,
+            max_cost_usd=budget.remaining_usd(),
         )
+        aligned_responses = _align_model_items(
+            by_model=eval_batch.responses_by_model,
+            model_specs=model_specs,
+            tasks=tasks,
+            stage_name="EvalBatch",
+            fill_missing_task_id=True,
+        )
+
+        eval_batch = eval_batch.model_copy(update={"responses_by_model": aligned_responses})
         logger.log_handoff(
             from_agent=answer_key_builder.name,
             to_agent=model_runner.name,
@@ -391,14 +462,17 @@ class MainAgent:
 
         responses_flat: list[ModelResponse] = []
         for spec in model_specs:
-            responses_flat.extend(eval_batch.responses_by_model.get(spec, []))
+            model_resps = aligned_responses[spec]
+            responses_flat.extend(model_resps)
+            for resp in model_resps:
+                if not resp.cached:
+                    budget.record_model(resp.cost_usd)
         write_jsonl(run_dir / "responses.jsonl", list(responses_flat))
 
         for t_idx, task in enumerate(tasks):
             per_task_resps = {
-                spec: eval_batch.responses_by_model[spec][t_idx]
+                spec: aligned_responses[spec][t_idx]
                 for spec in model_specs
-                if spec in eval_batch.responses_by_model
             }
             logger.log_handoff(
                 from_agent=answer_key_builder.name,
@@ -423,22 +497,23 @@ class MainAgent:
         if verified_batch.verifier_mode != "code":
             raise ValueError("Verifier must run in deterministic code mode")
 
+        aligned_verdicts = _align_model_items(
+            by_model=verified_batch.verdicts_by_model,
+            model_specs=model_specs,
+            tasks=tasks,
+            stage_name="VerifiedBatch",
+        )
+
+        verified_batch = verified_batch.model_copy(update={"verdicts_by_model": aligned_verdicts})
+
         verdicts_flat: list[Verdict] = []
         for spec in model_specs:
-            verdicts_flat.extend(verified_batch.verdicts_by_model.get(spec, []))
+            verdicts_flat.extend(aligned_verdicts[spec])
         write_jsonl(run_dir / "verdicts.jsonl", list(verdicts_flat))
 
         for t_idx, task in enumerate(tasks):
-            per_task_resps = {
-                spec: eval_batch.responses_by_model[spec][t_idx]
-                for spec in model_specs
-                if spec in eval_batch.responses_by_model
-            }
-            per_task_verdicts = {
-                spec: verified_batch.verdicts_by_model[spec][t_idx]
-                for spec in model_specs
-                if spec in verified_batch.verdicts_by_model
-            }
+            per_task_resps = {spec: aligned_responses[spec][t_idx] for spec in model_specs}
+            per_task_verdicts = {spec: aligned_verdicts[spec][t_idx] for spec in model_specs}
             logger.log_handoff(
                 from_agent=model_runner.name,
                 to_agent=verifier.name,

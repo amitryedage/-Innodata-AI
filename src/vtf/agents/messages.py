@@ -141,6 +141,7 @@ class AnalysisReport(BaseModel):
     agent_llm: str
     total_tasks: int = Field(ge=0)
     total_cost_usd: float = Field(ge=0.0)
+    agent_cost_usd: float = Field(ge=0.0, default=0.0)
     summaries: list[ModelRunSummary]
     family_breakdown: dict[str, dict[str, float]] = Field(default_factory=dict)
     skill_breakdown: dict[str, dict[str, float]] = Field(default_factory=dict)

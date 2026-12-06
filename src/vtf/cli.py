@@ -6,7 +6,7 @@ import typer
 from rich.console import Console
 from rich.table import Table
 
-from vtf.agents import AgentMode, MainAgent, PipelineResult
+from vtf.agents import AgentMode, MainAgent, PipelineResult, has_text_llm_key
 from vtf.config import RunConfig
 from vtf.generators.difficulty import DifficultyPreset
 from vtf.runner import RunResult, run_benchmark
@@ -210,7 +210,13 @@ def _execute_pipeline_cli(
     active_specs = parsed_models if parsed_models is not None else config.model_specs()
     effective_agent_llm = (config.agent_llm if agent_llm is None else agent_llm).strip()
     specs_for_hosts = list(active_specs)
+    include_agent = False
     if effective_agent_llm:
+        if agent_mode == "llm":
+            include_agent = True
+        elif agent_mode == "auto":
+            include_agent = has_text_llm_key(effective_agent_llm, config=config)
+    if include_agent:
         specs_for_hosts.append(effective_agent_llm)
     allowed = _parse_allow_hosts(allow_host, specs_for_hosts)
     return MainAgent().run(

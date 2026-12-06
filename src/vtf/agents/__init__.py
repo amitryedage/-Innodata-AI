@@ -33,6 +33,7 @@ from vtf.agents.protocols import (
     VerifierAgent,
 )
 from vtf.agents.workers import (
+    AgentBudget,
     CodeAnswerKeyBuilder,
     CodeImageGenerator,
     CodeModelRunner,
@@ -44,6 +45,7 @@ from vtf.agents.workers import (
 
 __all__ = [
     "DETERMINISTIC_ONLY_ROLES",
+    "AgentBudget",
     "AgentMode",
     "AnalysisReport",
     "AnalystReporterAgent",
